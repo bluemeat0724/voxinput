@@ -16,7 +16,7 @@ final class StatusMenu: NSObject {
             ? "\(source.title) · \(QwenRecognizer.defaultModel)" : source.title
         return NSMenuItem(title: title, action: #selector(useSource(_:)), keyEquivalent: "")
     }
-    private let settings = NSMenuItem(title: "识别设置…", action: #selector(openSettings), keyEquivalent: "")
+    private let settings = NSMenuItem(title: "服务设置…", action: #selector(openSettings), keyEquivalent: "")
     private let shortcut = NSMenuItem(title: "修改快捷键…", action: #selector(editShortcut), keyEquivalent: "")
     private let quit = NSMenuItem(title: "退出 AudioInput", action: #selector(quitApp), keyEquivalent: "q")
     private let selectSource: (Configuration.Source) throws -> Void

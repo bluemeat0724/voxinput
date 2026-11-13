@@ -66,7 +66,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 345),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
-        window.title = "识别设置"
+        window.title = "服务设置"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()

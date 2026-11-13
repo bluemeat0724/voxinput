@@ -20,7 +20,7 @@ actor SenseVoiceRecognizer {
             let model = directory.appendingPathComponent("model.int8.onnx").path
             let tokens = directory.appendingPathComponent("tokens.txt").path
             guard SenseVoiceModel.isInstalled(in: directory) else {
-                throw AudioInputError("本地模型尚未安装。请在识别设置中下载 SenseVoice Small。")
+                throw AudioInputError("本地模型尚未安装。请在服务设置中下载 SenseVoice Small。")
             }
             var config = SherpaOnnxOfflineRecognizerConfig()
             config.feat_config.sample_rate = Int32(AudioRecorder.sampleRate)

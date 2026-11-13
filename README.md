@@ -6,7 +6,7 @@ macOS 菜单栏语音输入。按全局快捷键录音，结束后将转写写�
 
 适用于 Apple Silicon Mac（macOS 13 或更新版本）。从 [GitHub Releases](https://github.com/bluemeat0724/audio_input/releases) 下载 DMG，将 AudioInput 拖入「应用程序」。发布包使用本地证书签名，未经过 Apple 公证。
 
-首次打开后，按提示授予麦克风和辅助功能权限。默认按 `Control–Option–空格` 开始录音，再按一次结束。录音或识别期间可按 Esc 取消。菜单栏可修改快捷键，「识别设置」可切换按住说话模式。
+首次打开后，按提示授予麦克风和辅助功能权限。默认按 `Control–Option–空格` 开始录音，再按一次结束。录音或识别期间可按 Esc 取消。菜单栏可修改快捷键，「服务设置」可切换按住说话模式。
 
 ## 识别来源
 

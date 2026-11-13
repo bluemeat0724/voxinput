@@ -54,7 +54,7 @@ struct CloudProfile: Codable {
             try profile.save(source)
             return profile
         } catch {
-            throw AudioInputError("无法读取\(source.title)配置。请在识别设置中重新保存。")
+            throw AudioInputError("无法读取\(source.title)配置。请在服务设置中重新保存。")
         }
     }
 

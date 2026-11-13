@@ -240,7 +240,7 @@ final class App: NSObject, NSApplicationDelegate {
                     if let profile = try CloudProfile.load(source) {
                         applySource(source, cloud: try profile.recognizer(for: source))
                     } else {
-                        reportError("请在识别设置中配置\(source.title)。")
+                        reportError("请在服务设置中配置\(source.title)。")
                     }
                 } catch { reportError(error.localizedDescription) }
             }
