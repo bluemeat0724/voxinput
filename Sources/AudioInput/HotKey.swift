@@ -1,0 +1,262 @@
+import AppKit
+import Carbon
+
+@MainActor
+final class HotKey {
+    private var handler: EventHandlerRef?
+    private var key: EventHotKeyRef?
+    private var escape: EventHotKeyRef?
+    private var isDown = false
+    private var keyID: UInt32 = 0
+    private var combination: (code: UInt32, modifiers: UInt32)?
+    private var commandTap: CFMachPort?
+    private var commandSource: CFRunLoopSource?
+    private var commandSide: CommandGesture.Side?
+    private var commandGesture = CommandGesture()
+    private var holdDelay: Task<Void, Never>?
+    private var commandRecording = false
+    var holdCommand = false
+    var commandAllowed: () -> Bool = { true }
+    private(set) var name = ""
+    private let changed: (Bool) -> Void
+    private let cancel: () -> Void
+    private let interruptRecording: () -> Void
+    private static let signature: OSType = 0x41756449
+    private static let modifiers: [(name: String, flag: NSEvent.ModifierFlags, carbon: Int, symbol: String, label: String)] = [
+        ("ctrl", .control, controlKey, "⌃", "Control"), ("opt", .option, optionKey, "⌥", "Option"),
+        ("shift", .shift, shiftKey, "⇧", "Shift"), ("cmd", .command, cmdKey, "⌘", "Command"),
+    ]
+    private static let keyCodes: [String: Int] = [
+        "space": kVK_Space, "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C,
+        "d": kVK_ANSI_D, "e": kVK_ANSI_E, "f": kVK_ANSI_F, "g": kVK_ANSI_G,
+        "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K,
+        "l": kVK_ANSI_L, "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O,
+        "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S,
+        "t": kVK_ANSI_T, "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W,
+        "x": kVK_ANSI_X, "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
+        "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
+        "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7,
+        "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+    ]
+
+    static func capturedName(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> String? {
+        let held = modifiers.filter { flags.contains($0.flag) }
+        guard !held.isEmpty, let key = keyCodes.first(where: { $0.value == Int(keyCode) })?.key else { return nil }
+        return (held.map(\.name) + [key]).joined(separator: "+")
+    }
+
+    static func displayName(_ name: String, spoken: Bool = false) -> String {
+        if let side = CommandGesture.Side(rawValue: name) { return side.label }
+        let parts = name.split(separator: "+")
+        guard let key = parts.last, let code = keyCodes[String(key)] else { return "未设置" }
+        let held = modifiers.filter { parts.dropLast().contains(Substring($0.name)) }
+        let letter = key == "space" ? "空格" : (keyLabel(UInt16(code)) ?? key.uppercased())
+        return (held.map { spoken ? $0.label : $0.symbol } + [letter]).joined(separator: spoken ? " + " : "")
+    }
+
+    private static func keyLabel(_ code: UInt16) -> String? {
+        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        var state: UInt32 = 0
+        var length = 0
+        var characters = [UniChar](repeating: 0, count: 8)
+        let result = UCKeyTranslate(UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self),
+                                    code, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                                    OptionBits(kUCKeyTranslateNoDeadKeysMask), &state,
+                                    characters.count, &length, &characters)
+        guard result == noErr, length > 0 else { return nil }
+        return String(decoding: characters.prefix(length), as: UTF16.self).uppercased()
+    }
+
+    init(changed: @escaping (Bool) -> Void, cancel: @escaping () -> Void,
+         interruptRecording: @escaping () -> Void) throws {
+        self.changed = changed
+        self.cancel = cancel
+        self.interruptRecording = interruptRecording
+        let types = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            let hotKey = Unmanaged<HotKey>.fromOpaque(context).takeUnretainedValue()
+            return MainActor.assumeIsolated { hotKey.handle(event) }
+        }, types.count, types, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        guard status == noErr else { throw AudioInputError("无法初始化全局快捷键（\(status)）。") }
+    }
+
+    func setShortcut(_ shortcut: String, requestPermission: Bool = false) throws {
+        if let side = CommandGesture.Side(rawValue: shortcut) {
+            try setCommandShortcut(side, requestPermission: requestPermission)
+            return
+        }
+        let parts = shortcut.lowercased().split(separator: "+", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        let held = Self.modifiers.filter { parts.dropLast().contains($0.name) }
+        guard parts.count > 1, let last = parts.last, let code = Self.keyCodes[last],
+              Set(parts.dropLast()).count == parts.count - 1,
+              held.count == parts.count - 1 else {
+            throw AudioInputError("请按住至少一个修饰键，再按字母、数字或空格。")
+        }
+        let codeValue = UInt32(code)
+        let modifiers = UInt32(held.reduce(0) { $0 | $1.carbon })
+        if combination?.code == codeValue, combination?.modifiers == modifiers { return }
+
+        let nextID = keyID == 1 ? UInt32(3) : 1
+        var replacement: EventHotKeyRef?
+        let registered = RegisterEventHotKey(codeValue, modifiers,
+            EventHotKeyID(signature: Self.signature, id: nextID),
+            GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &replacement)
+        guard registered == noErr else {
+            if registered == eventHotKeyExistsErr {
+                throw AudioInputError("该快捷键已被占用。请按另一组快捷键。")
+            }
+            throw AudioInputError("无法使用该快捷键（\(registered)）。请按另一组快捷键。")
+        }
+        if let key { UnregisterEventHotKey(key) }
+        removeCommandTap()
+        key = replacement
+        keyID = nextID
+        combination = (codeValue, modifiers)
+        isDown = false
+        name = (held.map(\.name) + [last]).joined(separator: "+")
+    }
+
+    func setCancelEnabled(_ enabled: Bool) -> OSStatus {
+        if enabled, escape == nil {
+            return RegisterEventHotKey(UInt32(kVK_Escape), 0,
+                EventHotKeyID(signature: Self.signature, id: 2),
+                GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &escape)
+        }
+        if !enabled, let escape {
+            UnregisterEventHotKey(escape)
+            self.escape = nil
+        }
+        return noErr
+    }
+
+    func invalidate() {
+        _ = setCancelEnabled(false)
+        removeCommandTap()
+        if let key { UnregisterEventHotKey(key) }
+        if let handler { RemoveEventHandler(handler) }
+        key = nil
+        handler = nil
+    }
+
+    private func handle(_ event: EventRef) -> OSStatus {
+        var id = EventHotKeyID()
+        let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+        guard status == noErr, id.signature == Self.signature else { return OSStatus(eventNotHandledErr) }
+        let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+        if id.id == 2 {
+            if pressed {
+                resetCommandGesture()
+                cancel()
+            }
+        } else if id.id == keyID, pressed != isDown {
+            isDown = pressed
+            changed(pressed)
+        }
+        return noErr
+    }
+
+    private func setCommandShortcut(_ side: CommandGesture.Side, requestPermission: Bool) throws {
+        if commandTap == nil {
+            let events: [CGEventType] = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown,
+                                         .otherMouseDown, .scrollWheel]
+            let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                              options: .listenOnly, eventsOfInterest: mask, callback: {
+                _, type, event, context in
+                if let context {
+                    let hotKey = Unmanaged<HotKey>.fromOpaque(context).takeUnretainedValue()
+                    MainActor.assumeIsolated {
+                        hotKey.handleCommandEvent(type, event: event)
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+                if requestPermission && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+                throw AudioInputError("请在「系统设置 → 隐私与安全性 → 输入监控」允许 AudioInput，然后重试。")
+            }
+            guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+                CFMachPortInvalidate(tap)
+                throw AudioInputError("无法启用 Command 快捷键。请重试。")
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            commandTap = tap
+            commandSource = source
+        }
+        resetCommandGesture()
+        if let key { UnregisterEventHotKey(key) }
+        key = nil
+        combination = nil
+        isDown = false
+        commandSide = side
+        name = side.rawValue
+    }
+
+    private func handleCommandEvent(_ type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            interruptCommandGesture()
+            if let commandTap { CGEvent.tapEnable(tap: commandTap, enable: true) }
+            return
+        }
+        guard type == .flagsChanged, let side = commandSide, commandAllowed() else {
+            interruptCommandGesture()
+            return
+        }
+        let previous = commandGesture.pending
+        let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+        let released = commandGesture.flagsChanged(keyCode: keyCode, flags: flags)
+        if released == side {
+            holdDelay?.cancel()
+            holdDelay = nil
+            if commandRecording {
+                commandRecording = false
+                changed(false)
+            } else if !holdCommand {
+                changed(true)
+                changed(false)
+            }
+        } else if previous == side && commandGesture.pending != side {
+            interruptCommandGesture()
+        } else if previous != side && commandGesture.pending == side && holdCommand {
+            // Let ordinary Command combinations pass before opening the microphone.
+            holdDelay = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) }
+                catch { return }
+                guard let self, self.commandAllowed() else { return }
+                self.commandRecording = true
+                self.changed(true)
+            }
+        }
+    }
+
+    func resetCommandGesture() {
+        commandGesture.reset()
+        holdDelay?.cancel()
+        holdDelay = nil
+        commandRecording = false
+    }
+
+    func interruptCommandGesture() {
+        let wasRecording = commandRecording
+        resetCommandGesture()
+        if wasRecording { interruptRecording() }
+    }
+
+    private func removeCommandTap() {
+        resetCommandGesture()
+        if let commandSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), commandSource, .commonModes) }
+        if let commandTap { CFMachPortInvalidate(commandTap) }
+        commandSource = nil
+        commandTap = nil
+        commandSide = nil
+    }
+}

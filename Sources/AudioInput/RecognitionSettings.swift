@@ -1,0 +1,298 @@
+import AppKit
+
+@MainActor
+final class RecognitionSettings: NSWindowController, NSWindowDelegate {
+    private typealias Source = Configuration.Source
+
+    private let sources = NSSegmentedControl(
+        labels: Configuration.Source.allCases.map {
+            switch $0 {
+            case .local: "本地模型"
+            case .plan: "Token Plan"
+            case .payAsYouGo: "按量付费"
+            }
+        }, trackingMode: .selectOne, target: nil, action: nil
+    )
+    private let mode = NSPopUpButton()
+    private let itn = NSButton(checkboxWithTitle: "启用数字格式化和标点（ITN）", target: nil, action: nil)
+    private let key = NSSecureTextField()
+    private let base = NSTextField()
+    private let message = NSTextField(wrappingLabelWithString: "")
+    private let modelStatus = NSTextField(wrappingLabelWithString: "")
+    private let progress = NSProgressIndicator()
+    private let download = NSButton(title: "下载模型", target: nil, action: nil)
+    private let test = NSButton(title: "测试转写", target: nil, action: nil)
+    private let save = NSButton(title: "保存", target: nil, action: nil)
+    private let cloud = NSStackView()
+    private let local = NSStackView()
+
+    private let modelDirectory: URL
+    private let onSave: (Configuration.Source, QwenProfile, QwenRecognizer, Bool) throws -> Void
+    private let onModeChange: (Configuration.Mode) -> Void
+    private let onITNChange: (Bool) -> Void
+    private var source = Source.local
+    private var selectOnSave: Source?
+    private var testTask: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
+    private var downloadError: String?
+    private var verifyingDownload = false
+    private var pasteMonitor: Any?
+
+    init(modelDirectory: URL, mode initialMode: Configuration.Mode, useITN: Bool,
+         onSave: @escaping (Configuration.Source, QwenProfile, QwenRecognizer, Bool) throws -> Void,
+         onModeChange: @escaping (Configuration.Mode) -> Void,
+         onITNChange: @escaping (Bool) -> Void) {
+        self.modelDirectory = modelDirectory
+        self.onSave = onSave
+        self.onModeChange = onModeChange
+        self.onITNChange = onITNChange
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 285),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init(window: window)
+        window.title = "识别设置"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+
+        sources.target = self
+        sources.action = #selector(switchSource)
+        sources.setAccessibilityLabel("识别来源配置")
+        mode.addItems(withTitles: ["按一下开始／结束", "按住说话"])
+        mode.selectItem(at: initialMode == .toggle ? 0 : 1)
+        mode.target = self
+        mode.action = #selector(changeHotKeyMode)
+        mode.setAccessibilityLabel("快捷键触发")
+        itn.state = useITN ? .on : .off
+        itn.target = self
+        itn.action = #selector(changeITN)
+        itn.setAccessibilityHelp("仅适用于本地 SenseVoice。关闭后，数字可能以汉字输出。")
+        key.setAccessibilityLabel("API Key")
+        base.setAccessibilityLabel("Base URL")
+        for field in [key, base] {
+            field.usesSingleLineMode = true
+            field.cell?.isScrollable = true
+            field.isAutomaticTextCompletionEnabled = false
+        }
+        message.textColor = .secondaryLabelColor
+        message.maximumNumberOfLines = 3
+        modelStatus.maximumNumberOfLines = 3
+        progress.style = .bar
+        progress.minValue = 0
+        progress.maxValue = 1
+        progress.setAccessibilityLabel("模型下载进度")
+        for (button, action) in [(download, #selector(downloadModel)), (test, #selector(testProfile)), (save, #selector(saveProfile))] {
+            button.target = self
+            button.action = action
+        }
+        save.keyEquivalent = "\r"
+        let form = NSGridView(views: [[NSTextField(labelWithString: "API Key"), key],
+                                     [NSTextField(labelWithString: "Base URL"), base]])
+        form.columnSpacing = 12
+        form.rowSpacing = 10
+        form.column(at: 0).xPlacement = .trailing
+        form.column(at: 1).xPlacement = .fill
+        let actions = NSStackView(views: [test, save])
+        actions.spacing = 8
+
+        for section in [local, cloud] {
+            section.orientation = .vertical
+            section.alignment = .leading
+            section.spacing = 12
+        }
+        for view in [form, actions, message] { cloud.addArrangedSubview(view) }
+        for view in [modelStatus, progress, download, itn] { local.addArrangedSubview(view) }
+
+        let modeRow = NSStackView(views: [NSTextField(labelWithString: "快捷键触发"), mode])
+        modeRow.spacing = 10
+        let separator = NSBox()
+        separator.boxType = .separator
+        let content = NSView()
+        window.contentView = content
+        let body = NSStackView(views: [sources, separator, local, cloud, modeRow])
+        body.orientation = .vertical
+        body.alignment = .leading
+        body.spacing = 15
+        body.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(body)
+        NSLayoutConstraint.activate([
+            body.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22),
+            body.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
+            body.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            body.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
+            sources.widthAnchor.constraint(equalTo: body.widthAnchor),
+            separator.widthAnchor.constraint(equalTo: body.widthAnchor),
+            cloud.widthAnchor.constraint(equalTo: body.widthAnchor),
+            local.widthAnchor.constraint(equalTo: body.widthAnchor),
+            form.widthAnchor.constraint(equalTo: cloud.widthAnchor),
+            message.widthAnchor.constraint(equalTo: cloud.widthAnchor),
+            modelStatus.widthAnchor.constraint(equalTo: local.widthAnchor),
+            progress.widthAnchor.constraint(equalTo: local.widthAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard pasteMonitor == nil else { return }
+        // In a menu-bar app, Command-V does not always reach the Edit menu.
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window, (event.window ?? NSApp.keyWindow) === window,
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+                  event.charactersIgnoringModifiers?.lowercased() == "v",
+                  let editor = window.firstResponder as? NSText,
+                  editor === self.key.currentEditor() || editor === self.base.currentEditor() else { return event }
+            editor.paste(nil)
+            return nil
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = nil
+    }
+
+    func open(_ source: Configuration.Source, selectAfterSave: Bool = false) {
+        if window?.isVisible != true || self.source != source || selectAfterSave {
+            selectOnSave = selectAfterSave ? source : nil
+            sources.selectedSegment = Source.allCases.firstIndex(of: source) ?? 0
+            switchSource()
+        }
+        showWindow(nil)
+        if #available(macOS 14, *) { NSApp.activate() }
+        else { NSApp.activate(ignoringOtherApps: true) }
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func switchSource() {
+        cancelTest()
+        source = Source.allCases[sources.selectedSegment]
+        local.isHidden = source != .local
+        cloud.isHidden = source == .local
+        guard source != .local else {
+            refreshDownload()
+            window?.makeFirstResponder(sources)
+            return
+        }
+        save.title = selectOnSave == source ? "保存并切换" : "保存"
+        key.stringValue = ""
+        base.stringValue = source.defaultBaseURL
+        message.stringValue = "测试会发送一段示例音频。"
+        do {
+            if let profile = try QwenProfile.load(source) {
+                key.stringValue = profile.key
+                base.stringValue = profile.baseURL
+            }
+        } catch {
+            message.stringValue = error.localizedDescription
+        }
+        window?.makeFirstResponder(key)
+    }
+
+    @objc private func changeHotKeyMode() { onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold) }
+
+    @objc private func changeITN() { onITNChange(itn.state == .on) }
+
+    @objc private func saveProfile() {
+        do {
+            window?.makeFirstResponder(nil)
+            let (profile, recognizer) = try editedProfile()
+            try onSave(source, profile, recognizer, selectOnSave == source)
+            if selectOnSave == source { selectOnSave = nil }
+            save.title = "保存"
+            message.stringValue = "已保存\(source.title)。"
+        } catch {
+            message.stringValue = error.localizedDescription
+        }
+    }
+
+    @objc private func testProfile() {
+        do {
+            window?.makeFirstResponder(nil)
+            let (_, recognizer) = try editedProfile()
+            guard let sample = Bundle.main.url(forResource: "recognition-test", withExtension: "wav") else {
+                throw AudioInputError("找不到随应用附带的测试音频。")
+            }
+            let samples = try SenseVoiceRecognizer.readWAV(sample.path)
+            setTesting(true)
+            message.stringValue = "正在转写示例音频…"
+            testTask = Task { [weak self] in
+                let result: String
+                do { result = "转写成功：\(try await recognizer.recognize(samples))" }
+                catch { result = error.localizedDescription }
+                guard !Task.isCancelled else { return }
+                self?.message.stringValue = result
+                self?.testTask = nil
+                self?.setTesting(false)
+            }
+        } catch {
+            message.stringValue = error.localizedDescription
+        }
+    }
+
+    private func editedProfile() throws -> (QwenProfile, QwenRecognizer) {
+        let profile = QwenProfile(key: key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  baseURL: base.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        return (profile, try QwenRecognizer(source: source, profile: profile))
+    }
+
+    private func setTesting(_ testing: Bool) {
+        for control in [key, base, test, save] as [NSControl] { control.isEnabled = !testing }
+    }
+
+    private func cancelTest() {
+        testTask?.cancel()
+        testTask = nil
+        setTesting(false)
+    }
+
+    @objc private func downloadModel() {
+        guard downloadTask == nil else { return }
+        downloadError = nil
+        verifyingDownload = false
+        progress.doubleValue = 0
+        downloadTask = Task { [weak self, modelDirectory] in
+            do {
+                try await SenseVoiceModel.download(to: modelDirectory) { [weak self] fraction in
+                    Task { @MainActor in
+                        guard let self, self.downloadTask != nil, !self.verifyingDownload else { return }
+                        if let fraction {
+                            self.progress.doubleValue = max(self.progress.doubleValue, fraction)
+                        } else {
+                            self.verifyingDownload = true
+                            self.refreshDownload()
+                        }
+                    }
+                }
+            } catch {
+                self?.downloadError = (error as? AudioInputError)?.message ?? "下载或安装失败。请检查网络和磁盘空间后重试。"
+            }
+            self?.downloadTask = nil
+            self?.refreshDownload()
+        }
+        refreshDownload()
+    }
+
+    private func refreshDownload() {
+        let installed = SenseVoiceModel.isInstalled(in: modelDirectory)
+        let downloading = downloadTask != nil
+        progress.isHidden = !downloading
+        progress.isIndeterminate = downloading && verifyingDownload
+        if progress.isIndeterminate { progress.startAnimation(nil) }
+        else { progress.stopAnimation(nil) }
+        download.isHidden = installed && !downloading
+        download.isEnabled = !downloading
+        download.title = downloadError == nil ? "下载模型" : "重试下载"
+        if downloading {
+            modelStatus.stringValue = verifyingDownload ? "正在校验并安装模型…" : "正在下载 SenseVoice Small（约 155 MB）…"
+        } else if installed {
+            modelStatus.stringValue = "SenseVoice Small 已安装，可离线听写。"
+        } else {
+            modelStatus.stringValue = downloadError ?? "下载 SenseVoice Small（约 155 MB）后，即可离线听写。"
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        cancelTest()
+        key.stringValue = ""
+    }
+}

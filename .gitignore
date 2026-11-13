@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Build products and downloaded models
+.build/
+
 # OS and editor files
 .DS_Store
 .idea/
