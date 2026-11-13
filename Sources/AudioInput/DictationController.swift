@@ -12,7 +12,6 @@ final class DictationController {
     private(set) var state = State.idle {
         didSet { stateChanged?(state) }
     }
-    private(set) var lastResult: String?
     var stateChanged: ((State) -> Void)?
     var reportError: ((String) -> Void)?
 
@@ -87,7 +86,6 @@ final class DictationController {
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw AudioInputError("No speech was recognized.")
                 }
-                lastResult = text
                 state = .writing
                 try await insert(text)
             } catch {

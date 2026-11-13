@@ -81,7 +81,7 @@ struct TextInserter {
         guard staged else { throw AudioInputError("Could not write to the clipboard.") }
     }
 
-    static func copy(_ text: String, to pasteboard: NSPasteboard = .general) throws {
+    private static func copy(_ text: String, to pasteboard: NSPasteboard) throws {
         pasteboard.clearContents()
         guard pasteboard.setString(text, forType: .string) else {
             throw AudioInputError("无法写入剪贴板。请重试。")

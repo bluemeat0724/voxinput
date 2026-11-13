@@ -79,7 +79,7 @@ final class App: NSObject, NSApplicationDelegate {
             }
             let (started, pending) = AsyncStream<CheckedContinuation<String, Never>>.makeStream()
             let expected = "测试。现在是 9.5 秒。"
-            let recovered = "自动粘贴失败后仍可复制。"
+            let failedPaste = "测试粘贴失败提示。"
             let pasteError = "Simulated paste failure."
             var inserted: [String] = []
             var reportedError: String?
@@ -87,8 +87,8 @@ final class App: NSObject, NSApplicationDelegate {
                 if samples == [2] { return expected }
                 return await withCheckedContinuation { pending.yield($0) }
             }, insert: { text in
-                if text == recovered { throw AudioInputError(pasteError) }
                 inserted.append(text)
+                if text == failedPaste { throw AudioInputError(pasteError) }
             })
             controller.reportError = { reportedError = $0 }
             guard let cancelled = controller.transcribe([1]) else {
@@ -103,7 +103,7 @@ final class App: NSObject, NSApplicationDelegate {
             lateResult.resume(returning: "cancelled result")
             await cancelled.value
             await next?.value
-            guard inserted == [expected], controller.lastResult == expected, controller.state == .idle else {
+            guard inserted == [expected], controller.state == .idle else {
                 throw AudioInputError("Dictation did not insert only the unmodified, uncancelled result.")
             }
             print("Cancellation and transcript passthrough check passed.")
@@ -112,12 +112,12 @@ final class App: NSObject, NSApplicationDelegate {
             }
             // A late Command interruption is only allowed to cancel recording.
             controller.cancel(recordingOnly: true)
-            result.resume(returning: recovered)
+            result.resume(returning: failedPaste)
             await timedOut.value
-            guard controller.lastResult == recovered, reportedError == pasteError, controller.state == .idle else {
-                throw AudioInputError("A Command interruption or failed paste lost the transcript.")
+            guard inserted == [expected, failedPaste], reportedError == pasteError, controller.state == .idle else {
+                throw AudioInputError("Late Command interruption or paste failure was handled incorrectly.")
             }
-            print("Late Command interruption and failed paste recovery check passed.")
+            print("Late Command interruption and paste error check passed.")
             try await TextInserter.selfCheck()
             print("Editable input and clipboard fallback check passed.")
             try AudioRecorder.selfCheck()
@@ -167,7 +167,7 @@ final class App: NSObject, NSApplicationDelegate {
             ?? env[source == .plan ? "DASHSCOPE_BASE_URL_PLAN" : "DASHSCOPE_BASE_URL"]
             ?? source.defaultBaseURL
         let recognizer = try QwenRecognizer(source: source, profile: CloudProfile(key: key ?? "", baseURL: base),
-                                           model: env["DASHSCOPE_ASR_MODELS"] ?? "qwen-audio-3.0-asr-flash")
+                                           model: env["DASHSCOPE_ASR_MODELS"] ?? QwenRecognizer.defaultModel)
         print(try await recognizer.recognize(samples))
     }
 
@@ -231,7 +231,7 @@ final class App: NSObject, NSApplicationDelegate {
                 self.preferences.set(shortcut.name, forKey: "hotKey")
                 self.log.info("Shortcut: \(shortcut.name, privacy: .public).")
                 self.refreshMenu()
-            }, lastResult: { [weak controller] in controller?.lastResult })
+            })
             self.statusMenu = statusMenu
             do { try shortcut.setShortcut(preferences.string(forKey: "hotKey") ?? Configuration.defaultHotKey) }
             catch { reportError(error.localizedDescription) }
@@ -317,7 +317,11 @@ final class App: NSObject, NSApplicationDelegate {
     private func openSettings(_ source: Source, selectAfterSave: Bool = false) {
         if settings == nil {
             settings = RecognitionSettings(modelDirectory: modelDirectory, mode: mode,
-                                           useITN: preferences.bool(forKey: Self.senseVoiceITNKey), onSave: {
+                                           useITN: preferences.bool(forKey: Self.senseVoiceITNKey),
+                                           recognizeLocal: { [weak self] samples in
+                guard let self else { throw CancellationError() }
+                return try await self.localRecognition(samples)
+            }, onSave: {
                 [weak self] source, profile, recognizer, select in
                 guard let self else { return }
                 guard self.controller?.state == .idle else {

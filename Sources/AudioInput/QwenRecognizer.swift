@@ -1,6 +1,8 @@
 import Foundation
 
 struct QwenRecognizer {
+    static let defaultModel = "qwen-audio-3.0-asr-flash"
+
     private struct Response: Decodable {
         struct Output: Decodable { let text: String? }
         let output: Output?
@@ -13,7 +15,7 @@ struct QwenRecognizer {
     private let model: String
     private let session: URLSession
 
-    init(source: Configuration.Source, profile: CloudProfile, model: String = "qwen-audio-3.0-asr-flash",
+    init(source: Configuration.Source, profile: CloudProfile, model: String = Self.defaultModel,
          session: URLSession? = nil) throws {
         let key = profile.key
         guard !key.isEmpty,

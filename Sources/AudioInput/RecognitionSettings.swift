@@ -19,7 +19,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let itn = NSButton(checkboxWithTitle: "启用数字格式化和标点（ITN）", target: nil, action: nil)
     private let key = NSSecureTextField()
     private let base = NSTextField()
+    private let cloudModel = NSTextField(labelWithString: "模型  \(QwenRecognizer.defaultModel)")
     private let message = NSTextField(wrappingLabelWithString: "")
+    private let localTestMessage = NSTextField(wrappingLabelWithString: "")
     private let modelStatus = NSTextField(wrappingLabelWithString: "")
     private let modelPath = NSTextField(labelWithString: "")
     private let chooseDirectory = NSButton(title: "选择目录…", target: nil, action: nil)
@@ -27,11 +29,13 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let progress = NSProgressIndicator()
     private let download = NSButton(title: "下载模型", target: nil, action: nil)
     private let test = NSButton(title: "测试转写", target: nil, action: nil)
+    private let localTest = NSButton(title: "测试转写", target: nil, action: nil)
     private let save = NSButton(title: "保存", target: nil, action: nil)
     private let cloud = NSStackView()
     private let local = NSStackView()
 
     private var modelDirectory: URL
+    private let recognizeLocal: Recognize
     private let onSave: (Source, CloudProfile, @escaping Recognize, Bool) throws -> Void
     private let onModeChange: (Configuration.Mode) -> Void
     private let onITNChange: (Bool) -> Void
@@ -48,11 +52,13 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     var isEditing: Bool { window?.isKeyWindow == true || window?.attachedSheet?.isKeyWindow == true }
 
     init(modelDirectory: URL, mode initialMode: Configuration.Mode, useITN: Bool,
+         recognizeLocal: @escaping ([Float]) async throws -> String,
          onSave: @escaping (Configuration.Source, CloudProfile, @escaping ([Float]) async throws -> String, Bool) throws -> Void,
          onModeChange: @escaping (Configuration.Mode) -> Void,
          onITNChange: @escaping (Bool) -> Void,
          onModelDirectoryChange: @escaping (URL) throws -> Void) {
         self.modelDirectory = modelDirectory
+        self.recognizeLocal = recognizeLocal
         self.onSave = onSave
         self.onModeChange = onModeChange
         self.onITNChange = onITNChange
@@ -87,8 +93,13 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             field.setContentHuggingPriority(.defaultLow, for: .horizontal)
             field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
-        message.textColor = .secondaryLabelColor
-        message.maximumNumberOfLines = 3
+        cloudModel.textColor = .secondaryLabelColor
+        for label in [message, localTestMessage] {
+            label.textColor = .secondaryLabelColor
+            label.maximumNumberOfLines = 3
+            label.isSelectable = true
+        }
+        localTestMessage.isHidden = true
         modelStatus.maximumNumberOfLines = 3
         modelPath.isSelectable = true
         modelPath.usesSingleLineMode = true
@@ -103,7 +114,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         progress.setAccessibilityLabel("模型下载进度")
         for (button, action) in [(chooseDirectory, #selector(chooseModelDirectory)),
                                  (resetDirectory, #selector(resetModelDirectory)), (download, #selector(downloadModel)),
-                                 (test, #selector(testProfile)), (save, #selector(saveProfile))] {
+                                 (test, #selector(testRecognition)), (localTest, #selector(testRecognition)),
+                                 (save, #selector(saveProfile))] {
             button.target = self
             button.action = action
         }
@@ -124,8 +136,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             section.alignment = .leading
             section.spacing = 12
         }
-        for view in [form, actions, message] { cloud.addArrangedSubview(view) }
-        for view in [directoryActions, modelPath, modelStatus, progress, download, itn] { local.addArrangedSubview(view) }
+        for view in [form, cloudModel, actions, message] { cloud.addArrangedSubview(view) }
+        for view in [directoryActions, modelPath, modelStatus, progress, download, itn, localTest, localTestMessage] {
+            local.addArrangedSubview(view)
+        }
 
         let modeRow = NSStackView(views: [NSTextField(labelWithString: "快捷键触发"), mode])
         modeRow.spacing = 10
@@ -150,6 +164,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             local.widthAnchor.constraint(equalTo: body.widthAnchor),
             form.widthAnchor.constraint(equalTo: cloud.widthAnchor),
             message.widthAnchor.constraint(equalTo: cloud.widthAnchor),
+            localTestMessage.widthAnchor.constraint(equalTo: local.widthAnchor),
             modelStatus.widthAnchor.constraint(equalTo: local.widthAnchor),
             modelPath.widthAnchor.constraint(equalTo: local.widthAnchor),
             progress.widthAnchor.constraint(equalTo: local.widthAnchor),
@@ -203,6 +218,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         key.stringValue = ""
         base.stringValue = source.defaultBaseURL
         base.isEditable = source != .deepSeek
+        cloudModel.isHidden = source == .deepSeek
         message.stringValue = source == .deepSeek ? "测试会向 DeepSeek 发送一段示例音频。" : "测试会发送一段示例音频。"
         do {
             if let profile = try CloudProfile.load(source) {
@@ -216,7 +232,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
 
     @objc private func changeHotKeyMode() { onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold) }
 
-    @objc private func changeITN() { onITNChange(itn.state == .on) }
+    @objc private func changeITN() {
+        localTestMessage.isHidden = true
+        onITNChange(itn.state == .on)
+    }
 
     @objc private func saveProfile() {
         do {
@@ -231,27 +250,43 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func testProfile() {
+    @objc private func testRecognition() {
+        guard testTask == nil else { return }
+        let testingLocally = source == .local
+        if testingLocally {
+            guard downloadTask == nil, SenseVoiceModel.isInstalled(in: modelDirectory) else { return }
+        }
+        let feedback = testingLocally ? localTestMessage : message
+        feedback.isHidden = false
         do {
             window?.makeFirstResponder(nil)
-            let (_, recognizer) = try editedProfile()
+            let recognizer = testingLocally ? recognizeLocal : try editedProfile().1
             guard let sample = Bundle.main.url(forResource: "recognition-test", withExtension: "wav") else {
                 throw AudioInputError("找不到随应用附带的测试音频。")
             }
             let samples = try SenseVoiceRecognizer.readWAV(sample.path)
-            setTesting(true)
-            message.stringValue = "正在转写示例音频…"
-            testTask = Task { [weak self] in
+            feedback.stringValue = "正在转写示例音频…"
+            testTask = Task { [weak self, weak feedback] in
+                let started = ProcessInfo.processInfo.systemUptime
                 let result: String
-                do { result = "转写成功：\(try await recognizer(samples))" }
-                catch { result = error.localizedDescription }
+                do {
+                    let text = try await recognizer(samples)
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw AudioInputError("未识别到语音。")
+                    }
+                    result = "转写成功：\(text)"
+                } catch {
+                    result = error.localizedDescription
+                }
                 guard !Task.isCancelled else { return }
-                self?.message.stringValue = result
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                feedback?.stringValue = "耗时 \(String(format: "%.2f", elapsed)) 秒 · \(result)"
                 self?.testTask = nil
-                self?.setTesting(false)
+                self?.updateTestControls()
             }
+            updateTestControls()
         } catch {
-            message.stringValue = error.localizedDescription
+            feedback.stringValue = error.localizedDescription
         }
     }
 
@@ -261,18 +296,22 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         return (profile, try profile.recognizer(for: source))
     }
 
-    private func setTesting(_ testing: Bool) {
+    private func updateTestControls() {
+        let testing = testTask != nil
         for control in [key, base, test, save] as [NSControl] { control.isEnabled = !testing }
+        itn.isEnabled = !testing
+        refreshDownload()
     }
 
     private func cancelTest() {
         testTask?.cancel()
         testTask = nil
-        setTesting(false)
+        localTestMessage.isHidden = true
+        updateTestControls()
     }
 
     @objc private func chooseModelDirectory() {
-        guard downloadTask == nil, let window else { return }
+        guard downloadTask == nil, testTask == nil, let window else { return }
         let panel = NSOpenPanel()
         panel.title = "选择 SenseVoice 模型目录"
         panel.prompt = "选择目录"
@@ -290,11 +329,12 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     @objc private func resetModelDirectory() { changeModelDirectory(to: Configuration.modelDirectory) }
 
     private func changeModelDirectory(to directory: URL) {
-        guard downloadTask == nil, directory != modelDirectory else { return }
+        guard downloadTask == nil, testTask == nil, directory != modelDirectory else { return }
         do {
             try onModelDirectoryChange(directory)
             modelDirectory = directory
             downloadMessage = nil
+            localTestMessage.isHidden = true
             refreshDownload()
         } catch {
             modelStatus.stringValue = error.localizedDescription
@@ -302,6 +342,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func downloadModel() {
+        guard testTask == nil else { return }
         if let downloadTask {
             guard !verifyingDownload, !downloadTask.isCancelled else { return }
             downloadTask.cancel()
@@ -364,14 +405,16 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         modelPath.stringValue = path
         modelPath.toolTip = modelDirectory.path
         modelPath.setAccessibilityLabel("当前模型目录：\(path)")
-        chooseDirectory.isEnabled = !downloading
-        resetDirectory.isEnabled = !downloading && modelDirectory != Configuration.modelDirectory
+        chooseDirectory.isEnabled = !downloading && testTask == nil
+        resetDirectory.isEnabled = chooseDirectory.isEnabled && modelDirectory != Configuration.modelDirectory
+        localTest.isHidden = !installed || downloading
+        localTest.isEnabled = installed && !downloading && testTask == nil
         progress.isHidden = !downloading
         progress.isIndeterminate = downloading && verifyingDownload
         if progress.isIndeterminate { progress.startAnimation(nil) }
         else { progress.stopAnimation(nil) }
         download.isHidden = installed && !downloading
-        download.isEnabled = !cancelling && (!downloading || !verifyingDownload)
+        download.isEnabled = !cancelling && (!downloading || !verifyingDownload) && testTask == nil
         download.title = downloading ? "取消下载" : (downloadMessage == nil ? "下载模型" : "重试下载")
         if downloading {
             if cancelling { modelStatus.stringValue = "正在取消下载…" }
