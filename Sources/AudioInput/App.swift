@@ -106,6 +106,8 @@ final class App: NSObject, NSApplicationDelegate {
                 throw AudioInputError("A Command interruption or failed paste lost the transcript.")
             }
             print("Late Command interruption and failed paste recovery check passed.")
+            try AudioRecorder.selfCheck()
+            print("Audio format change check passed.")
             guard HotKey.capturedName(keyCode: UInt16(kVK_Space), flags: [.option, .control, .capsLock])
                     == Configuration.defaultHotKey,
                   HotKey.capturedName(keyCode: UInt16(kVK_ANSI_4), flags: [.command, .shift]) == "shift+cmd+4",

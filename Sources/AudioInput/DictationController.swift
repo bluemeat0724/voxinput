@@ -26,8 +26,7 @@ final class DictationController {
         guard state == .idle else { return }
         do {
             try recorder.start { [weak self] in
-                self?.cancel()
-                self?.reportError?("The microphone changed during recording.")
+                self?.stop(emptyRecordingMessage: "音频设备切换后无法继续录音。请检查系统声音输入后重试。")
             }
         } catch {
             reportError?(error.localizedDescription)
@@ -42,13 +41,13 @@ final class DictationController {
         }
     }
 
-    func stop() {
+    func stop(emptyRecordingMessage: String = "No usable microphone audio was captured.") {
         guard state == .recording else { return }
         timeout?.cancel()
         timeout = nil
         let samples = recorder.stop()
         guard !samples.isEmpty else {
-            reportError?("No usable microphone audio was captured.")
+            reportError?(emptyRecordingMessage)
             state = .idle
             return
         }

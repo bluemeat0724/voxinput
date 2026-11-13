@@ -7,79 +7,119 @@ final class AudioRecorder {
     nonisolated static let maxSeconds = 120
     private var engine: AVAudioEngine?
     private var capture: Capture?
+    private var tappedInput: AVAudioInputNode?
     private var deviceChange: (any NSObjectProtocol)?
     private var recordingID: UUID?
+    private var recovery: Task<Void, Never>?
+    private var restarts = 0
 
     func start(interrupted: @escaping @MainActor @Sendable () -> Void) throws {
         let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0,
-              let output = AVAudioFormat(standardFormatWithSampleRate: Double(Self.sampleRate), channels: 1),
-              let converter = AVAudioConverter(from: format, to: output) else {
-            throw AudioInputError("No usable microphone input.")
-        }
-        let capture = Capture(converter: converter, format: output, limit: Self.sampleRate * Self.maxSeconds)
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { @Sendable buffer, _ in
-            capture.append(buffer)
-        }
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            throw error
-        }
+        let capture = Capture()
         self.engine = engine
         self.capture = capture
         let id = UUID()
         recordingID = id
+        restarts = 0
         deviceChange = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                if self?.recordingID == id { interrupted() }
+            // AVAudioEngine can post on an internal queue; return before touching its graph.
+            Task { @MainActor in
+                guard let self, self.recordingID == id, self.recovery == nil else { return }
+                self.recovery = Task { await self.recover(interrupted: interrupted) }
             }
         }
+        do { try startEngine(engine, capture: capture) }
+        catch {
+            _ = stop()
+            throw error
+        }
+    }
+
+    private func startEngine(_ engine: AVAudioEngine, capture: Capture) throws {
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw AudioInputError("没有可用的麦克风输入。")
+        }
+        input.installTap(onBus: 0, bufferSize: 2048, format: nil) { @Sendable buffer, _ in
+            capture.append(buffer)
+        }
+        tappedInput = input
+        try engine.start()
+    }
+
+    private func recover(interrupted: @MainActor @Sendable () -> Void) async {
+        guard !Task.isCancelled, let engine, let capture else { return }
+        while !engine.isRunning, restarts < 3 {
+            // ponytail: bounded retries while Bluetooth settles; a longer outage ends this take.
+            restarts += 1
+            do { try await Task.sleep(for: .milliseconds(250)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            if engine.isRunning { break }
+            engine.stop()
+            tappedInput?.removeTap(onBus: 0)
+            tappedInput = nil
+            do { try startEngine(engine, capture: capture) }
+            catch { continue }
+        }
+        recovery = nil
+        if !engine.isRunning { interrupted() }
     }
 
     func stop() -> [Float] {
         recordingID = nil
+        recovery?.cancel()
+        recovery = nil
         if let deviceChange { NotificationCenter.default.removeObserver(deviceChange) }
         deviceChange = nil
-        if let engine {
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
-        }
+        engine?.stop()
+        tappedInput?.removeTap(onBus: 0)
+        tappedInput = nil
         engine = nil
         let samples = capture?.finish() ?? []
         capture = nil
         return samples
     }
 
+    nonisolated static func selfCheck() throws {
+        let capture = Capture()
+        for (rate, value) in [(16_000.0, Float(0.25)), (48_000.0, Float(-0.25))] {
+            let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+            let count = AVAudioFrameCount(rate / 10)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count)!
+            buffer.frameLength = count
+            buffer.floatChannelData![0].update(repeating: value, count: Int(count))
+            capture.append(buffer)
+        }
+        let samples = capture.finish()
+        guard samples.prefix(1600).count == 1600,
+              samples.prefix(1600).allSatisfy({ $0 > 0.2 }),
+              samples.dropFirst(1600).contains(where: { $0 < -0.2 }) else {
+            throw AudioInputError("A microphone format change lost captured audio.")
+        }
+    }
+
     private final class Capture: @unchecked Sendable {
         // The tap and stop path share only this lock-protected buffer and converter.
         private let lock = NSLock()
-        private let converter: AVAudioConverter
-        private let format: AVAudioFormat
-        private let limit: Int
+        private var converter: AVAudioConverter?
+        private let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1)!
+        private let limit = sampleRate * maxSeconds
         private var samples: [Float] = []
-        private var failed = false
         private var finished = false
-
-        init(converter: AVAudioConverter, format: AVAudioFormat, limit: Int) {
-            self.converter = converter
-            self.format = format
-            self.limit = limit
-        }
 
         func append(_ buffer: AVAudioPCMBuffer) {
             lock.withLock {
-                guard !finished, !failed, samples.count < limit, buffer.frameLength > 0 else { return }
-                let capacity = ceil(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate) + 64
-                guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(capacity)) else {
-                    failed = true
-                    return
+                guard !finished, samples.count < limit, buffer.frameLength > 0 else { return }
+                if converter?.inputFormat != buffer.format {
+                    converter = AVAudioConverter(from: buffer.format, to: format)
                 }
+                guard let converter else { return }
+                let capacity = ceil(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate) + 64
+                guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(capacity)) else { return }
                 // AVAudioConverter invokes its input block synchronously during convert.
                 nonisolated(unsafe) var pending: AVAudioPCMBuffer? = buffer
                 let status = converter.convert(to: output, error: nil) { _, status in
@@ -88,7 +128,7 @@ final class AudioRecorder {
                     return pending
                 }
                 guard status != .error, let channel = output.floatChannelData?[0] else {
-                    failed = true
+                    self.converter = nil
                     return
                 }
                 let count = min(Int(output.frameLength), limit - samples.count)
@@ -99,7 +139,7 @@ final class AudioRecorder {
         func finish() -> [Float] {
             lock.withLock {
                 finished = true
-                return failed ? [] : samples
+                return samples
             }
         }
     }
