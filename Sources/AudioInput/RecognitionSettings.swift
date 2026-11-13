@@ -19,6 +19,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let base = NSTextField()
     private let message = NSTextField(wrappingLabelWithString: "")
     private let modelStatus = NSTextField(wrappingLabelWithString: "")
+    private let modelPath = NSTextField(labelWithString: "")
+    private let chooseDirectory = NSButton(title: "选择目录…", target: nil, action: nil)
+    private let resetDirectory = NSButton(title: "恢复默认", target: nil, action: nil)
     private let progress = NSProgressIndicator()
     private let download = NSButton(title: "下载模型", target: nil, action: nil)
     private let test = NSButton(title: "测试转写", target: nil, action: nil)
@@ -26,10 +29,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let cloud = NSStackView()
     private let local = NSStackView()
 
-    private let modelDirectory: URL
+    private var modelDirectory: URL
     private let onSave: (Configuration.Source, QwenProfile, QwenRecognizer, Bool) throws -> Void
     private let onModeChange: (Configuration.Mode) -> Void
     private let onITNChange: (Bool) -> Void
+    private let onModelDirectoryChange: (URL) throws -> Void
     private var source = Source.local
     private var selectOnSave: Source?
     private var testTask: Task<Void, Never>?
@@ -37,16 +41,19 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private var downloadError: String?
     private var verifyingDownload = false
     private var pasteMonitor: Any?
+    var isEditing: Bool { window?.isKeyWindow == true || window?.attachedSheet?.isKeyWindow == true }
 
     init(modelDirectory: URL, mode initialMode: Configuration.Mode, useITN: Bool,
          onSave: @escaping (Configuration.Source, QwenProfile, QwenRecognizer, Bool) throws -> Void,
          onModeChange: @escaping (Configuration.Mode) -> Void,
-         onITNChange: @escaping (Bool) -> Void) {
+         onITNChange: @escaping (Bool) -> Void,
+         onModelDirectoryChange: @escaping (URL) throws -> Void) {
         self.modelDirectory = modelDirectory
         self.onSave = onSave
         self.onModeChange = onModeChange
         self.onITNChange = onITNChange
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 285),
+        self.onModelDirectoryChange = onModelDirectoryChange
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 345),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "识别设置"
@@ -76,11 +83,20 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         message.textColor = .secondaryLabelColor
         message.maximumNumberOfLines = 3
         modelStatus.maximumNumberOfLines = 3
+        modelPath.isSelectable = true
+        modelPath.usesSingleLineMode = true
+        modelPath.lineBreakMode = .byTruncatingMiddle
+        chooseDirectory.setAccessibilityLabel("选择模型目录")
+        resetDirectory.setAccessibilityLabel("恢复默认模型目录")
+        let directoryActions = NSStackView(views: [NSTextField(labelWithString: "模型目录"), chooseDirectory, resetDirectory])
+        directoryActions.spacing = 8
         progress.style = .bar
         progress.minValue = 0
         progress.maxValue = 1
         progress.setAccessibilityLabel("模型下载进度")
-        for (button, action) in [(download, #selector(downloadModel)), (test, #selector(testProfile)), (save, #selector(saveProfile))] {
+        for (button, action) in [(chooseDirectory, #selector(chooseModelDirectory)),
+                                 (resetDirectory, #selector(resetModelDirectory)), (download, #selector(downloadModel)),
+                                 (test, #selector(testProfile)), (save, #selector(saveProfile))] {
             button.target = self
             button.action = action
         }
@@ -100,7 +116,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             section.spacing = 12
         }
         for view in [form, actions, message] { cloud.addArrangedSubview(view) }
-        for view in [modelStatus, progress, download, itn] { local.addArrangedSubview(view) }
+        for view in [directoryActions, modelPath, modelStatus, progress, download, itn] { local.addArrangedSubview(view) }
 
         let modeRow = NSStackView(views: [NSTextField(labelWithString: "快捷键触发"), mode])
         modeRow.spacing = 10
@@ -126,6 +142,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             form.widthAnchor.constraint(equalTo: cloud.widthAnchor),
             message.widthAnchor.constraint(equalTo: cloud.widthAnchor),
             modelStatus.widthAnchor.constraint(equalTo: local.widthAnchor),
+            modelPath.widthAnchor.constraint(equalTo: local.widthAnchor),
             progress.widthAnchor.constraint(equalTo: local.widthAnchor),
         ])
     }
@@ -245,6 +262,36 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         setTesting(false)
     }
 
+    @objc private func chooseModelDirectory() {
+        guard downloadTask == nil, let window else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择 SenseVoice 模型目录"
+        panel.prompt = "选择目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = modelDirectory
+        panel.beginSheetModal(for: window) { [weak self] response in
+            if response == .OK, let directory = panel.url {
+                self?.changeModelDirectory(to: directory.standardizedFileURL)
+            }
+        }
+    }
+
+    @objc private func resetModelDirectory() { changeModelDirectory(to: Configuration.modelDirectory) }
+
+    private func changeModelDirectory(to directory: URL) {
+        guard downloadTask == nil, directory != modelDirectory else { return }
+        do {
+            try onModelDirectoryChange(directory)
+            modelDirectory = directory
+            downloadError = nil
+            refreshDownload()
+        } catch {
+            modelStatus.stringValue = error.localizedDescription
+        }
+    }
+
     @objc private func downloadModel() {
         guard downloadTask == nil else { return }
         downloadError = nil
@@ -275,6 +322,12 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private func refreshDownload() {
         let installed = SenseVoiceModel.isInstalled(in: modelDirectory)
         let downloading = downloadTask != nil
+        let path = (modelDirectory.path as NSString).abbreviatingWithTildeInPath
+        modelPath.stringValue = path
+        modelPath.toolTip = modelDirectory.path
+        modelPath.setAccessibilityLabel("当前模型目录：\(path)")
+        chooseDirectory.isEnabled = !downloading
+        resetDirectory.isEnabled = !downloading && modelDirectory != Configuration.modelDirectory
         progress.isHidden = !downloading
         progress.isIndeterminate = downloading && verifyingDownload
         if progress.isIndeterminate { progress.startAnimation(nil) }
@@ -287,7 +340,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         } else if installed {
             modelStatus.stringValue = "SenseVoice Small 已安装，可离线听写。"
         } else {
-            modelStatus.stringValue = downloadError ?? "下载 SenseVoice Small（约 155 MB）后，即可离线听写。"
+            modelStatus.stringValue = downloadError ?? "此目录尚未安装模型。可下载 SenseVoice Small（约 155 MB），或选择已有模型的目录。"
         }
     }
 

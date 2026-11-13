@@ -33,7 +33,15 @@ bundle="$staging/AudioInput.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp scripts/Info.plist "$bundle/Contents/Info.plist"
 cp "$binary" "$bundle/Contents/MacOS/AudioInput"
-cp scripts/resources/recognition-test.wav "$bundle/Contents/Resources/"
+cp scripts/resources/recognition-test.wav scripts/resources/StatusVTemplate.pdf "$bundle/Contents/Resources/"
+iconset="$staging/AudioInput.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+    /usr/bin/sips -z "$size" "$size" design/icons/serif.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    pixels=$((size * 2))
+    /usr/bin/sips -z "$pixels" "$pixels" design/icons/serif.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+/usr/bin/iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/AudioInput.icns"
 /usr/bin/codesign --force --sign "$identity" --timestamp=none "$bundle"
 /usr/bin/codesign --verify --strict "$bundle"
 check_stopped

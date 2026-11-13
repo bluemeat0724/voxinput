@@ -8,12 +8,13 @@ enum SenseVoiceModel {
     private static let files = ["model.int8.onnx", "tokens.txt"]
 
     static func isInstalled(in directory: URL) -> Bool {
-        files.allSatisfy { name in
-            let file = directory.appendingPathComponent(name)
-            let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            return info?.isRegularFile == true && (info?.fileSize ?? 0) > 0
-                && FileManager.default.isReadableFile(atPath: file.path)
-        }
+        files.allSatisfy { isUsable(directory.appendingPathComponent($0)) }
+    }
+
+    private static func isUsable(_ file: URL) -> Bool {
+        let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        return info?.isRegularFile == true && (info?.fileSize ?? 0) > 0
+            && FileManager.default.isReadableFile(atPath: file.path)
     }
 
     static func download(to destination: URL, progress: @escaping @Sendable (Double?) -> Void) async throws {
@@ -41,9 +42,8 @@ enum SenseVoiceModel {
         }
 
         let manager = FileManager.default
-        let parent = destination.deletingLastPathComponent()
-        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
-        let staging = parent.appendingPathComponent(".sensevoice-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+        let staging = destination.appendingPathComponent(".sensevoice-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: staging) }
         let tar = Process()
@@ -57,11 +57,36 @@ enum SenseVoiceModel {
         guard tar.terminationStatus == 0, isInstalled(in: staging) else {
             throw AudioInputError("模型解压失败。请检查磁盘空间后重试。")
         }
-        if manager.fileExists(atPath: destination.path) {
-            _ = try manager.replaceItemAt(destination, withItemAt: staging, backupItemName: nil,
-                                          options: .usingNewMetadataOnly)
-        } else {
-            try manager.moveItem(at: staging, to: destination)
+        try installFiles(from: staging, to: destination)
+    }
+
+    private static func installFiles(from staging: URL, to destination: URL) throws {
+        for name in files {
+            let target = destination.appendingPathComponent(name)
+            if isUsable(target) { continue }
+            do { try FileManager.default.moveItem(at: staging.appendingPathComponent(name), to: target) }
+            catch let error as CocoaError where error.code == .fileWriteFileExists {
+                throw AudioInputError("现有的 \(name) 无法使用。请移走该文件或选择其他目录后重试。")
+            }
+        }
+    }
+
+    static func selfCheck() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("sensevoice-check-\(UUID().uuidString)")
+        let staging = directory.appendingPathComponent("staging")
+        try manager.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        for name in files { try Data("downloaded".utf8).write(to: staging.appendingPathComponent(name)) }
+        let existing = Data("existing".utf8)
+        let model = directory.appendingPathComponent("model.int8.onnx")
+        let unrelated = directory.appendingPathComponent("notes.txt")
+        try existing.write(to: model)
+        try existing.write(to: unrelated)
+        try installFiles(from: staging, to: directory)
+        guard isInstalled(in: directory), try Data(contentsOf: model) == existing,
+              try Data(contentsOf: unrelated) == existing else {
+            throw AudioInputError("Model installation did not preserve existing files.")
         }
     }
 

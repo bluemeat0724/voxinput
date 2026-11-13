@@ -2,6 +2,13 @@ import AppKit
 
 @MainActor
 final class StatusMenu: NSObject {
+    static let idleIcon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "StatusVTemplate", withExtension: "pdf"),
+              let image = NSImage(contentsOf: url), image.isValid else { return nil }
+        image.isTemplate = true
+        return image
+    }()
+
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let status = NSMenuItem()
     private let sources = Configuration.Source.allCases.map {
@@ -63,7 +70,8 @@ final class StatusMenu: NSObject {
         status.title = label
         status.action = state == .idle && errorMessage != nil ? #selector(showDictationError) : nil
         status.isEnabled = status.action != nil
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        let idleIcon = state == .idle && errorMessage == nil ? Self.idleIcon : nil
+        item.button?.image = idleIcon ?? NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         item.button?.setAccessibilityLabel("AudioInput，\(label)")
         item.button?.toolTip = "AudioInput · \(label)"
         for (candidate, row) in zip(Configuration.Source.allCases, sources) {

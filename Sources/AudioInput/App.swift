@@ -13,7 +13,9 @@ final class App: NSObject, NSApplicationDelegate {
     private var statusMenu: StatusMenu?
     private typealias Source = Configuration.Source
     private let preferences = UserDefaults.standard
-    private let localModel = SenseVoiceRecognizer(directory: Configuration.modelDirectory)
+    private var modelDirectory = Configuration.modelDirectory
+    private lazy var localModel = SenseVoiceRecognizer(directory: modelDirectory)
+    private static let modelDirectoryKey = "senseVoiceModelDirectory"
     private static let senseVoiceITNKey = "senseVoiceUseITN"
     private var settings: RecognitionSettings?
     private var source = Source.local
@@ -65,6 +67,16 @@ final class App: NSObject, NSApplicationDelegate {
 
     private static func runCommand(_ arguments: [String]) async throws {
         if arguments.count == 2, arguments[1] == "--self-check" {
+            if Bundle.main.bundleURL.pathExtension == "app" {
+                guard let filename = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+                      let url = Bundle.main.url(forResource: filename, withExtension: nil),
+                      let icon = NSImage(contentsOf: url), icon.isValid,
+                      let template = StatusMenu.idleIcon, template.isTemplate,
+                      template.size == NSSize(width: 16, height: 16) else {
+                    throw AudioInputError("The app icon or 16 pt menu bar template is missing or invalid.")
+                }
+                print("App icon and menu bar template check passed.")
+            }
             let (started, pending) = AsyncStream<CheckedContinuation<String, Never>>.makeStream()
             let expected = "测试。现在是 9.5 秒。"
             let recovered = "自动粘贴失败后仍可复制。"
@@ -108,6 +120,8 @@ final class App: NSObject, NSApplicationDelegate {
             print("Late Command interruption and failed paste recovery check passed.")
             try AudioRecorder.selfCheck()
             print("Audio format change check passed.")
+            try SenseVoiceModel.selfCheck()
+            print("Model directory reuse check passed.")
             guard HotKey.capturedName(keyCode: UInt16(kVK_Space), flags: [.option, .control, .capsLock])
                     == Configuration.defaultHotKey,
                   HotKey.capturedName(keyCode: UInt16(kVK_ANSI_4), flags: [.command, .shift]) == "shift+cmd+4",
@@ -156,6 +170,9 @@ final class App: NSObject, NSApplicationDelegate {
         do {
             source = Source(rawValue: preferences.string(forKey: "source") ?? "") ?? .local
             mode = Configuration.Mode(rawValue: preferences.string(forKey: "mode") ?? "") ?? .toggle
+            if let path = preferences.string(forKey: Self.modelDirectoryKey), path.hasPrefix("/") {
+                modelDirectory = URL(fileURLWithPath: path, isDirectory: true)
+            }
             preferences.register(defaults: [Self.senseVoiceITNKey: true])
             let inserter = TextInserter()
             let controller = DictationController(recognize: localRecognition, insert: inserter.insert)
@@ -169,8 +186,8 @@ final class App: NSObject, NSApplicationDelegate {
                         self.statusMenu?.previewActiveShortcut()
                         return
                     }
-                    guard self.settings?.window?.isKeyWindow != true else { return }
-                    if self.source == .local && !SenseVoiceModel.isInstalled(in: Configuration.modelDirectory) {
+                    guard self.settings?.isEditing != true else { return }
+                    if self.source == .local && !SenseVoiceModel.isInstalled(in: self.modelDirectory) {
                         self.openSettings(.local)
                         return
                     }
@@ -191,7 +208,7 @@ final class App: NSObject, NSApplicationDelegate {
             shortcut.holdCommand = mode == .hold
             shortcut.commandAllowed = { [weak self, weak controller] in
                 guard let self, let controller else { return false }
-                return self.statusMenu?.editingShortcut != true && self.settings?.window?.isKeyWindow != true
+                return self.statusMenu?.editingShortcut != true && self.settings?.isEditing != true
                     && (controller.state == .idle || controller.state == .recording)
             }
             self.controller = controller
@@ -265,7 +282,7 @@ final class App: NSObject, NSApplicationDelegate {
         guard controller?.state == .idle else { return }
         if source == .local {
             applySource(.local)
-            if !SenseVoiceModel.isInstalled(in: Configuration.modelDirectory) { openSettings(.local) }
+            if !SenseVoiceModel.isInstalled(in: modelDirectory) { openSettings(.local) }
         } else if source != self.source || !cloudReady {
             guard let profile = try QwenProfile.load(source) else {
                 openSettings(source, selectAfterSave: true)
@@ -293,7 +310,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func openSettings(_ source: Source, selectAfterSave: Bool = false) {
         if settings == nil {
-            settings = RecognitionSettings(modelDirectory: Configuration.modelDirectory, mode: mode,
+            settings = RecognitionSettings(modelDirectory: modelDirectory, mode: mode,
                                            useITN: preferences.bool(forKey: Self.senseVoiceITNKey), onSave: {
                 [weak self] source, profile, recognizer, select in
                 guard let self else { return }
@@ -309,6 +326,15 @@ final class App: NSObject, NSApplicationDelegate {
                 self?.preferences.set(mode.rawValue, forKey: "mode")
             }, onITNChange: { [weak self] enabled in
                 self?.preferences.set(enabled, forKey: Self.senseVoiceITNKey)
+            }, onModelDirectoryChange: { [weak self] directory in
+                guard let self, self.controller?.state == .idle else {
+                    throw AudioInputError("请等当前听写结束后再更改模型目录。")
+                }
+                self.modelDirectory = directory
+                self.preferences.set(directory == Configuration.modelDirectory ? nil : directory.path,
+                                     forKey: Self.modelDirectoryKey)
+                self.localModel = SenseVoiceRecognizer(directory: directory)
+                if self.source == .local { self.controller?.recognize = self.localRecognition }
             })
         }
         settings?.open(source, selectAfterSave: selectAfterSave)
