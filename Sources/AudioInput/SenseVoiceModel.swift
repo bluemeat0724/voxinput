@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 enum SenseVoiceModel {
     private static let release = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
@@ -17,16 +18,34 @@ enum SenseVoiceModel {
             && FileManager.default.isReadableFile(atPath: file.path)
     }
 
-    static func download(to destination: URL, progress: @escaping @Sendable (Double?) -> Void) async throws {
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
-        let (archive, response) = try await session.download(from: archiveURL, delegate: DownloadProgress(progress))
-        defer { try? FileManager.default.removeItem(at: archive) }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw AudioInputError("模型下载失败（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）。请重试。")
+    static func download(to destination: URL,
+                         progress: @escaping @MainActor @Sendable (Double?, Int64) -> Void) async throws {
+        let archive = try await fetchArchive { fraction, bytes in
+            Task { @MainActor in progress(fraction, bytes) }
         }
-        progress(nil)
+        defer { try? FileManager.default.removeItem(at: archive) }
+        await progress(nil, 0)
+        try Task.checkCancellation()
         try install(archive, to: destination)
+    }
+
+    private static func fetchArchive(from url: URL = archiveURL, configuration: URLSessionConfiguration = .ephemeral,
+                                     progress: @escaping @Sendable (Double, Int64) -> Void) async throws -> URL {
+        let activeTask = OSAllocatedUnfairLock<URLSessionDownloadTask?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { completion in
+                let delegate = ArchiveDownload(progress: progress, completion: completion)
+                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                let task = session.downloadTask(with: url)
+                activeTask.withLock { active in
+                    active = task
+                    if Task.isCancelled { task.cancel() }
+                    else { task.resume() }
+                }
+            }
+        } onCancel: {
+            activeTask.withLock { $0?.cancel() }
+        }
     }
 
     // Only extract these files from the verified archive. Stage on the destination volume.
@@ -71,7 +90,7 @@ enum SenseVoiceModel {
         }
     }
 
-    static func selfCheck() throws {
+    static func selfCheck() async throws {
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent("sensevoice-check-\(UUID().uuidString)")
         let staging = directory.appendingPathComponent("staging")
@@ -88,22 +107,104 @@ enum SenseVoiceModel {
               try Data(contentsOf: unrelated) == existing else {
             throw AudioInputError("Model installation did not preserve existing files.")
         }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ArchiveFixture.self]
+        let (updates, progress) = AsyncStream<(Double, Int64)>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let archive = try await fetchArchive(configuration: configuration) { progress.yield(($0, $1)) }
+        defer { try? manager.removeItem(at: archive) }
+        progress.finish()
+        var fractions = updates.makeAsyncIterator()
+        guard let (fraction, bytes) = await fractions.next(), fraction == 1, bytes == ArchiveFixture.data.count,
+              try Data(contentsOf: archive) == ArchiveFixture.data else {
+            throw AudioInputError("Model download did not report progress or keep the downloaded file.")
+        }
+
+        let (inFlight, started) = AsyncStream<Double>.makeStream()
+        let pending = Task {
+            try await fetchArchive(from: archiveURL.appendingPathComponent("cancel"), configuration: configuration) { fraction, _ in
+                started.yield(fraction)
+            }
+        }
+        var firstUpdate = inFlight.makeAsyncIterator()
+        _ = await firstUpdate.next()
+        pending.cancel()
+        started.finish()
+        switch await pending.result {
+        case .failure(let error as URLError) where error.code == .cancelled:
+            break
+        case .success(let archive):
+            try? manager.removeItem(at: archive)
+            throw AudioInputError("Model download completed after cancellation.")
+        case .failure(let error):
+            throw error
+        }
     }
 
-    private final class DownloadProgress: NSObject, URLSessionDownloadDelegate {
-        let progress: @Sendable (Double?) -> Void
+    private final class ArchiveDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let progress: @Sendable (Double, Int64) -> Void
+        let completion: CheckedContinuation<URL, Error>
+        // URLSession delivers both completion callbacks on its serial delegate queue.
+        private var result: Result<URL, Error>?
 
-        init(_ progress: @escaping @Sendable (Double?) -> Void) { self.progress = progress }
+        init(progress: @escaping @Sendable (Double, Int64) -> Void, completion: CheckedContinuation<URL, Error>) {
+            self.progress = progress
+            self.completion = completion
+        }
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                         didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                         totalBytesExpectedToWrite: Int64) {
             // Pinned archive size also gives progress when the CDN omits Content-Length.
             let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : 163_002_883
-            progress(min(1, Double(totalBytesWritten) / Double(expected)))
+            progress(min(1, Double(totalBytesWritten) / Double(expected)), totalBytesWritten)
         }
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didFinishDownloadingTo location: URL) {}
+                        didFinishDownloadingTo location: URL) {
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                result = .failure(AudioInputError("模型下载失败（HTTP \(status)）。请重试。"))
+                return
+            }
+            let manager = FileManager.default
+            let archive = manager.temporaryDirectory.appendingPathComponent("sensevoice-\(UUID().uuidString).tar.bz2")
+            result = Result {
+                // URLSession removes its temporary file when this callback returns.
+                try manager.moveItem(at: location, to: archive)
+                return archive
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            session.finishTasksAndInvalidate()
+            if let error {
+                if case .success(let archive) = result { try? FileManager.default.removeItem(at: archive) }
+                completion.resume(throwing: error)
+            } else {
+                completion.resume(with: result ?? .failure(URLError(.cannotCreateFile)))
+            }
+        }
+    }
+
+    private final class ArchiveFixture: URLProtocol, @unchecked Sendable {
+        static let data = Data(count: 65_536)
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Length": String(Self.data.count)])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if request.url?.lastPathComponent == "cancel" {
+                client?.urlProtocol(self, didLoad: Self.data.prefix(Self.data.count / 2))
+                return
+            }
+            client?.urlProtocol(self, didLoad: Self.data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
     }
 }

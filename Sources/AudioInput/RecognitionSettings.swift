@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private typealias Source = Configuration.Source
+    private typealias Recognize = ([Float]) async throws -> String
 
     private let sources = NSSegmentedControl(
         labels: Configuration.Source.allCases.map {
@@ -10,6 +11,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             case .local: "本地模型"
             case .plan: "Token Plan"
             case .payAsYouGo: "按量付费"
+            case .deepSeek: "DeepSeek"
             }
         }, trackingMode: .selectOne, target: nil, action: nil
     )
@@ -30,7 +32,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let local = NSStackView()
 
     private var modelDirectory: URL
-    private let onSave: (Configuration.Source, QwenProfile, QwenRecognizer, Bool) throws -> Void
+    private let onSave: (Source, CloudProfile, @escaping Recognize, Bool) throws -> Void
     private let onModeChange: (Configuration.Mode) -> Void
     private let onITNChange: (Bool) -> Void
     private let onModelDirectoryChange: (URL) throws -> Void
@@ -38,13 +40,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private var selectOnSave: Source?
     private var testTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
-    private var downloadError: String?
+    private var downloadID: UUID?
+    private var downloadMessage: String?
+    private var downloadedBytes: Int64 = 0
     private var verifyingDownload = false
     private var pasteMonitor: Any?
     var isEditing: Bool { window?.isKeyWindow == true || window?.attachedSheet?.isKeyWindow == true }
 
     init(modelDirectory: URL, mode initialMode: Configuration.Mode, useITN: Bool,
-         onSave: @escaping (Configuration.Source, QwenProfile, QwenRecognizer, Bool) throws -> Void,
+         onSave: @escaping (Configuration.Source, CloudProfile, @escaping ([Float]) async throws -> String, Bool) throws -> Void,
          onModeChange: @escaping (Configuration.Mode) -> Void,
          onITNChange: @escaping (Bool) -> Void,
          onModelDirectoryChange: @escaping (URL) throws -> Void) {
@@ -64,6 +68,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         sources.target = self
         sources.action = #selector(switchSource)
         sources.setAccessibilityLabel("识别来源配置")
+        window.initialFirstResponder = sources
         mode.addItems(withTitles: ["按一下开始／结束", "按住说话"])
         mode.selectItem(at: initialMode == .toggle ? 0 : 1)
         mode.target = self
@@ -79,6 +84,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             field.usesSingleLineMode = true
             field.cell?.isScrollable = true
             field.isAutomaticTextCompletionEnabled = false
+            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
         message.textColor = .secondaryLabelColor
         message.maximumNumberOfLines = 3
@@ -101,10 +108,12 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             button.action = action
         }
         save.keyEquivalent = "\r"
-        let form = NSGridView(views: [[NSTextField(labelWithString: "API Key"), key],
-                                     [NSTextField(labelWithString: "Base URL"), base]])
+        let keyLabel = NSTextField(labelWithString: "API Key")
+        let baseLabel = NSTextField(labelWithString: "Base URL")
+        let form = NSGridView(views: [[keyLabel, key], [baseLabel, base]])
         form.columnSpacing = 12
         form.rowSpacing = 10
+        form.column(at: 0).width = max(keyLabel.intrinsicContentSize.width, baseLabel.intrinsicContentSize.width)
         form.column(at: 0).xPlacement = .trailing
         form.column(at: 1).xPlacement = .fill
         let actions = NSStackView(views: [test, save])
@@ -181,28 +190,28 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func switchSource() {
+        window?.makeFirstResponder(sources)
         cancelTest()
         source = Source.allCases[sources.selectedSegment]
         local.isHidden = source != .local
         cloud.isHidden = source == .local
         guard source != .local else {
             refreshDownload()
-            window?.makeFirstResponder(sources)
             return
         }
         save.title = selectOnSave == source ? "保存并切换" : "保存"
         key.stringValue = ""
         base.stringValue = source.defaultBaseURL
-        message.stringValue = "测试会发送一段示例音频。"
+        base.isEditable = source != .deepSeek
+        message.stringValue = source == .deepSeek ? "测试会向 DeepSeek 发送一段示例音频。" : "测试会发送一段示例音频。"
         do {
-            if let profile = try QwenProfile.load(source) {
+            if let profile = try CloudProfile.load(source) {
                 key.stringValue = profile.key
-                base.stringValue = profile.baseURL
+                if source != .deepSeek { base.stringValue = profile.baseURL }
             }
         } catch {
             message.stringValue = error.localizedDescription
         }
-        window?.makeFirstResponder(key)
     }
 
     @objc private func changeHotKeyMode() { onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold) }
@@ -234,7 +243,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             message.stringValue = "正在转写示例音频…"
             testTask = Task { [weak self] in
                 let result: String
-                do { result = "转写成功：\(try await recognizer.recognize(samples))" }
+                do { result = "转写成功：\(try await recognizer(samples))" }
                 catch { result = error.localizedDescription }
                 guard !Task.isCancelled else { return }
                 self?.message.stringValue = result
@@ -246,10 +255,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func editedProfile() throws -> (QwenProfile, QwenRecognizer) {
-        let profile = QwenProfile(key: key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+    private func editedProfile() throws -> (CloudProfile, Recognize) {
+        let profile = CloudProfile(key: key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
                                   baseURL: base.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
-        return (profile, try QwenRecognizer(source: source, profile: profile))
+        return (profile, try profile.recognizer(for: source))
     }
 
     private func setTesting(_ testing: Bool) {
@@ -285,7 +294,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         do {
             try onModelDirectoryChange(directory)
             modelDirectory = directory
-            downloadError = nil
+            downloadMessage = nil
             refreshDownload()
         } catch {
             modelStatus.stringValue = error.localizedDescription
@@ -293,26 +302,54 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func downloadModel() {
-        guard downloadTask == nil else { return }
-        downloadError = nil
+        if let downloadTask {
+            guard !verifyingDownload, !downloadTask.isCancelled else { return }
+            downloadTask.cancel()
+            refreshDownload()
+            return
+        }
+        let id = UUID()
+        downloadID = id
+        downloadMessage = nil
         verifyingDownload = false
+        downloadedBytes = 0
         progress.doubleValue = 0
         downloadTask = Task { [weak self, modelDirectory] in
+            let speed = Task { [weak self] in
+                var previousBytes: Int64 = 0
+                var sampledAt = ProcessInfo.processInfo.systemUptime
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(1))
+                    guard let self, self.downloadID == id, self.downloadTask?.isCancelled == false,
+                          !self.verifyingDownload else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let bytesPerSecond = Int64(Double(self.downloadedBytes - previousBytes) / (now - sampledAt))
+                    sampledAt = now
+                    previousBytes = self.downloadedBytes
+                    let rate = ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .decimal)
+                    let percent = Int(self.progress.doubleValue * 100)
+                    self.modelStatus.stringValue = "正在下载 SenseVoice Small… \(percent)% · \(rate)/s"
+                }
+            }
+            defer { speed.cancel() }
             do {
-                try await SenseVoiceModel.download(to: modelDirectory) { [weak self] fraction in
-                    Task { @MainActor in
-                        guard let self, self.downloadTask != nil, !self.verifyingDownload else { return }
-                        if let fraction {
-                            self.progress.doubleValue = max(self.progress.doubleValue, fraction)
-                        } else {
-                            self.verifyingDownload = true
-                            self.refreshDownload()
-                        }
+                try await SenseVoiceModel.download(to: modelDirectory) { [weak self] fraction, bytes in
+                    guard let self, self.downloadID == id, self.downloadTask?.isCancelled == false,
+                          !self.verifyingDownload else { return }
+                    if let fraction {
+                        self.downloadedBytes = max(self.downloadedBytes, bytes)
+                        self.progress.doubleValue = max(self.progress.doubleValue, fraction)
+                    } else {
+                        self.verifyingDownload = true
+                        self.refreshDownload()
                     }
                 }
+            } catch where Task.isCancelled {
+                self?.downloadMessage = "下载已取消。"
             } catch {
-                self?.downloadError = (error as? AudioInputError)?.message ?? "下载或安装失败。请检查网络和磁盘空间后重试。"
+                self?.downloadMessage = (error as? AudioInputError)?.message ?? "下载或安装失败。请检查网络和磁盘空间后重试。"
             }
+            self?.downloadID = nil
             self?.downloadTask = nil
             self?.refreshDownload()
         }
@@ -322,6 +359,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private func refreshDownload() {
         let installed = SenseVoiceModel.isInstalled(in: modelDirectory)
         let downloading = downloadTask != nil
+        let cancelling = downloadTask?.isCancelled == true
         let path = (modelDirectory.path as NSString).abbreviatingWithTildeInPath
         modelPath.stringValue = path
         modelPath.toolTip = modelDirectory.path
@@ -333,14 +371,16 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         if progress.isIndeterminate { progress.startAnimation(nil) }
         else { progress.stopAnimation(nil) }
         download.isHidden = installed && !downloading
-        download.isEnabled = !downloading
-        download.title = downloadError == nil ? "下载模型" : "重试下载"
+        download.isEnabled = !cancelling && (!downloading || !verifyingDownload)
+        download.title = downloading ? "取消下载" : (downloadMessage == nil ? "下载模型" : "重试下载")
         if downloading {
-            modelStatus.stringValue = verifyingDownload ? "正在校验并安装模型…" : "正在下载 SenseVoice Small（约 155 MB）…"
+            if cancelling { modelStatus.stringValue = "正在取消下载…" }
+            else if verifyingDownload { modelStatus.stringValue = "正在校验并安装模型…" }
+            else { modelStatus.stringValue = "正在下载 SenseVoice Small（约 155 MB）…" }
         } else if installed {
             modelStatus.stringValue = "SenseVoice Small 已安装，可离线听写。"
         } else {
-            modelStatus.stringValue = downloadError ?? "此目录尚未安装模型。可下载 SenseVoice Small（约 155 MB），或选择已有模型的目录。"
+            modelStatus.stringValue = downloadMessage ?? "此目录尚未安装模型。可下载 SenseVoice Small（约 155 MB），或选择已有模型的目录。"
         }
     }
 

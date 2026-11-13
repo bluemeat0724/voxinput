@@ -118,10 +118,12 @@ final class App: NSObject, NSApplicationDelegate {
                 throw AudioInputError("A Command interruption or failed paste lost the transcript.")
             }
             print("Late Command interruption and failed paste recovery check passed.")
+            try await TextInserter.selfCheck()
+            print("Editable input and clipboard fallback check passed.")
             try AudioRecorder.selfCheck()
             print("Audio format change check passed.")
-            try SenseVoiceModel.selfCheck()
-            print("Model directory reuse check passed.")
+            try await SenseVoiceModel.selfCheck()
+            print("Model download progress and directory reuse check passed.")
             guard HotKey.capturedName(keyCode: UInt16(kVK_Space), flags: [.option, .control, .capsLock])
                     == Configuration.defaultHotKey,
                   HotKey.capturedName(keyCode: UInt16(kVK_ANSI_4), flags: [.command, .shift]) == "shift+cmd+4",
@@ -132,7 +134,7 @@ final class App: NSObject, NSApplicationDelegate {
             try CommandGesture.selfCheck()
             print("Shortcut capture check passed.")
             try await QwenRecognizer.selfCheck()
-            print("Qwen request and response check passed.")
+            print("Qwen and DeepSeek request and response checks passed.")
             return
         }
         guard (3...4).contains(arguments.count), arguments[1] == "--transcribe" else {
@@ -152,16 +154,19 @@ final class App: NSObject, NSApplicationDelegate {
         let payKey = env["DASHSCOPE_API_KEY"]
         let source: Source
         switch sourceName {
+        case Source.deepSeek.rawValue:
+            print(try await DeepSeekRecognizer(key: env["DEEPSEEK_API_KEY"] ?? "").recognize(samples))
+            return
         case "qwen": source = payKey?.hasPrefix("sk-sp-") == true ? .plan : .payAsYouGo
         case Source.plan.rawValue: source = .plan
         case Source.payAsYouGo.rawValue: source = .payAsYouGo
-        default: throw AudioInputError("Set AUDIO_INPUT_SOURCE to local, plan or pay-as-you-go.")
+        default: throw AudioInputError("Set AUDIO_INPUT_SOURCE to local, plan, pay-as-you-go or deepseek.")
         }
         let key = source == .plan ? (planKey ?? payKey) : payKey
         let base = env["DASHSCOPE_ASR_BASE_URL"]
             ?? env[source == .plan ? "DASHSCOPE_BASE_URL_PLAN" : "DASHSCOPE_BASE_URL"]
             ?? source.defaultBaseURL
-        let recognizer = try QwenRecognizer(source: source, profile: QwenProfile(key: key ?? "", baseURL: base),
+        let recognizer = try QwenRecognizer(source: source, profile: CloudProfile(key: key ?? "", baseURL: base),
                                            model: env["DASHSCOPE_ASR_MODELS"] ?? "qwen-audio-3.0-asr-flash")
         print(try await recognizer.recognize(samples))
     }
@@ -202,6 +207,7 @@ final class App: NSObject, NSApplicationDelegate {
                     recordingMode = self.mode
                     self.statusMenu?.setError(nil)
                     controller.start()
+                    if controller.state == .recording { inserter.prepareFocusedApplication() }
                 }
             }, cancel: { [weak controller] in controller?.cancel() },
                interruptRecording: { [weak controller] in controller?.cancel(recordingOnly: true) })
@@ -231,8 +237,8 @@ final class App: NSObject, NSApplicationDelegate {
             catch { reportError(error.localizedDescription) }
             if source != .local {
                 do {
-                    if let profile = try QwenProfile.load(source) {
-                        applySource(source, cloud: try QwenRecognizer(source: source, profile: profile))
+                    if let profile = try CloudProfile.load(source) {
+                        applySource(source, cloud: try profile.recognizer(for: source))
                     } else {
                         reportError("请在识别设置中配置\(source.title)。")
                     }
@@ -284,11 +290,11 @@ final class App: NSObject, NSApplicationDelegate {
             applySource(.local)
             if !SenseVoiceModel.isInstalled(in: modelDirectory) { openSettings(.local) }
         } else if source != self.source || !cloudReady {
-            guard let profile = try QwenProfile.load(source) else {
+            guard let profile = try CloudProfile.load(source) else {
                 openSettings(source, selectAfterSave: true)
                 return
             }
-            applySource(source, cloud: try QwenRecognizer(source: source, profile: profile))
+            applySource(source, cloud: try profile.recognizer(for: source))
         }
     }
 
@@ -298,8 +304,8 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func applySource(_ source: Source, cloud: QwenRecognizer? = nil) {
-        controller?.recognize = cloud?.recognize ?? localRecognition
+    private func applySource(_ source: Source, cloud: (([Float]) async throws -> String)? = nil) {
+        controller?.recognize = cloud ?? localRecognition
         cloudReady = cloud != nil
         self.source = source
         preferences.set(source.rawValue, forKey: "source")

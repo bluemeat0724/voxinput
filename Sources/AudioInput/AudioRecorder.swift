@@ -84,6 +84,31 @@ final class AudioRecorder {
         return samples
     }
 
+    nonisolated static func wav(_ samples: [Float]) -> Data {
+        let byteCount = UInt32(samples.count * 2)
+        let sampleRate = UInt32(AudioRecorder.sampleRate)
+        var wav = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+        }
+        append(36 + byteCount)
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(1))
+        append(sampleRate)
+        append(sampleRate * 2)
+        append(UInt16(2))
+        append(UInt16(16))
+        wav.append(contentsOf: "data".utf8)
+        append(byteCount)
+        for sample in samples {
+            let clipped = sample.isFinite ? min(1, max(-1, sample)) : 0
+            append(Int16(clamping: Int((clipped * 32_768).rounded())))
+        }
+        return wav
+    }
+
     nonisolated static func selfCheck() throws {
         let capture = Capture()
         for (rate, value) in [(16_000.0, Float(0.25)), (48_000.0, Float(-0.25))] {

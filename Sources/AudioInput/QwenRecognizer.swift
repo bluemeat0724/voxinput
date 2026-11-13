@@ -8,27 +8,19 @@ struct QwenRecognizer {
         let code: String?
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
     private let key: String
     private let endpoint: URL
     private let model: String
     private let session: URLSession
 
-    init(source: Configuration.Source, profile: QwenProfile, model: String = "qwen-audio-3.0-asr-flash",
+    init(source: Configuration.Source, profile: CloudProfile, model: String = "qwen-audio-3.0-asr-flash",
          session: URLSession? = nil) throws {
         let key = profile.key
         guard !key.isEmpty,
               key.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw AudioInputError("请输入有效的千问 API Key。")
         }
-        guard source != .local, (source == .plan) == key.hasPrefix("sk-sp-") else {
+        guard (source == .plan || source == .payAsYouGo), (source == .plan) == key.hasPrefix("sk-sp-") else {
             throw AudioInputError("API Key 与所选计费方式不匹配。Token Plan Key 以 sk-sp- 开头。")
         }
         guard var base = URLComponents(string: profile.baseURL), base.scheme?.lowercased() == "https",
@@ -61,7 +53,7 @@ struct QwenRecognizer {
         guard !samples.isEmpty, samples.count <= AudioRecorder.sampleRate * AudioRecorder.maxSeconds else {
             throw AudioInputError("Qwen requires between one sample and 120 seconds of audio.")
         }
-        let audio = "data:audio/wav;base64,\(Self.wav(samples).base64EncodedString())"
+        let audio = "data:audio/wav;base64,\(AudioRecorder.wav(samples).base64EncodedString())"
         let content = ["type": "input_audio", "input_audio": ["data": audio]] as [String: Any]
         let body: [String: Any] = [
             "model": model,
@@ -114,29 +106,12 @@ struct QwenRecognizer {
         }
         return text
     }
+}
 
-    private static func wav(_ samples: [Float]) -> Data {
-        let byteCount = UInt32(samples.count * 2)
-        let sampleRate = UInt32(AudioRecorder.sampleRate)
-        var wav = Data("RIFF".utf8)
-        func append<T: FixedWidthInteger>(_ value: T) {
-            withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
-        }
-        append(36 + byteCount)
-        wav.append(contentsOf: "WAVEfmt ".utf8)
-        append(UInt32(16))
-        append(UInt16(1))
-        append(UInt16(1))
-        append(sampleRate)
-        append(sampleRate * 2)
-        append(UInt16(2))
-        append(UInt16(16))
-        wav.append(contentsOf: "data".utf8)
-        append(byteCount)
-        for sample in samples {
-            let clipped = sample.isFinite ? min(1, max(-1, sample)) : 0
-            append(Int16(clamping: Int((clipped * 32_768).rounded())))
-        }
-        return wav
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

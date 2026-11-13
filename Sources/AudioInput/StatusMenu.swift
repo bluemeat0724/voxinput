@@ -107,10 +107,10 @@ final class StatusMenu: NSObject {
 
     @objc private func copyLastResult() {
         guard copyResult.isEnabled, let text = lastResult() else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        if !pasteboard.setString(text, forType: .string) {
-            showError("无法复制上次结果", AudioInputError("无法写入剪贴板。请重试。"))
+        do {
+            try TextInserter.copy(text)
+        } catch {
+            showError("无法复制上次结果", error)
         }
     }
 

@@ -6,9 +6,9 @@ extension QwenRecognizer {
         configuration.protocolClasses = [QwenFixture.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let plan = QwenProfile(key: "sk-sp-test-key",
+        let plan = CloudProfile(key: "sk-sp-test-key",
                                baseURL: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1")
-        let pay = QwenProfile(key: "test-key",
+        let pay = CloudProfile(key: "test-key",
                               baseURL: "https://example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/")
         for (source, profile) in [(Configuration.Source.plan, plan), (.payAsYouGo, pay)] {
             let recognizer = try QwenRecognizer(source: source, profile: profile, session: session)
@@ -17,9 +17,9 @@ extension QwenRecognizer {
         }
         for (source, profile) in [
             (Configuration.Source.payAsYouGo, plan), (.plan, pay),
-            (.plan, QwenProfile(key: plan.key, baseURL: pay.baseURL)),
-            (.payAsYouGo, QwenProfile(key: pay.key, baseURL: plan.baseURL)),
-            (.payAsYouGo, QwenProfile(key: pay.key, baseURL: pay.baseURL + "?key=not-allowed")),
+            (.plan, CloudProfile(key: plan.key, baseURL: pay.baseURL)),
+            (.payAsYouGo, CloudProfile(key: pay.key, baseURL: plan.baseURL)),
+            (.payAsYouGo, CloudProfile(key: pay.key, baseURL: pay.baseURL + "?key=not-allowed")),
         ] {
             guard (try? QwenRecognizer(source: source, profile: profile, session: session)) == nil else {
                 throw AudioInputError("Qwen accepted a mismatched key or invalid Base URL.")
@@ -31,7 +31,7 @@ extension QwenRecognizer {
             ("empty", "No speech was recognized."),
             ("missing", "Qwen ASR response did not contain output.text."),
         ] {
-            let profile = QwenProfile(key: key, baseURL: Configuration.Source.payAsYouGo.defaultBaseURL)
+            let profile = CloudProfile(key: key, baseURL: Configuration.Source.payAsYouGo.defaultBaseURL)
             let recognizer = try QwenRecognizer(source: .payAsYouGo, profile: profile, session: session)
             do {
                 _ = try await recognizer.recognize([-1, 0, 1])
@@ -39,6 +39,18 @@ extension QwenRecognizer {
                 continue
             }
             throw AudioInputError("Qwen fixture failed for \(key).")
+        }
+
+        for (key, expected) in [("deepseek-test", "测试成功。"), ("deepseek-busy", "HTTP 503")] {
+            let recognizer = try DeepSeekRecognizer(key: key, session: session)
+            do {
+                let text = try await recognizer.recognize([-1, 0, 1])
+                guard key == "deepseek-test", text == expected else {
+                    throw AudioInputError("DeepSeek fixture returned the wrong text.")
+                }
+            } catch let error as AudioInputError where key == "deepseek-busy" && error.message.contains(expected) {
+                continue
+            }
         }
     }
 }
@@ -59,17 +71,33 @@ private final class QwenFixture: URLProtocol, @unchecked Sendable {
                 body.append(contentsOf: buffer.prefix(count))
             }
         }
-        let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
-        let input = payload?["input"] as? [String: Any]
-        let messages = input?["messages"] as? [[String: Any]]
-        let content = messages?.first?["content"] as? [[String: Any]]
-        let audio = content?.first?["input_audio"] as? [String: String]
         let wav = Data([
             82, 73, 70, 70, 42, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32,
             16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0,
             100, 97, 116, 97, 6, 0, 0, 0, 0, 128, 0, 0, 255, 127,
         ])
         let authorization = request.value(forHTTPHeaderField: "Authorization")
+        if authorization?.hasPrefix("Bearer deepseek-") == true {
+            let prefix = "multipart/form-data; boundary="
+            let contentType = request.value(forHTTPHeaderField: "Content-Type") ?? ""
+            let boundary = String(contentType.dropFirst(prefix.count))
+            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+            guard request.url?.absoluteString == "https://api.deepseek.com/v1/tools/asr",
+                  request.httpMethod == "POST", contentType.hasPrefix(prefix), !boundary.isEmpty,
+                  body == Data(header.utf8) + wav + Data("\r\n--\(boundary)--\r\n".utf8) else {
+                client?.urlProtocol(self, didFailWithError: AudioInputError("Unexpected DeepSeek multipart WAV request."))
+                return
+            }
+            let busy = authorization == "Bearer deepseek-busy"
+            respond(status: busy ? 503 : 200, json: busy ? "{}" : #"{"text":"测试成功。","duration_ms":1}"#)
+            return
+        }
+
+        let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let input = payload?["input"] as? [String: Any]
+        let messages = input?["messages"] as? [[String: Any]]
+        let content = messages?.first?["content"] as? [[String: Any]]
+        let audio = content?.first?["input_audio"] as? [String: String]
         let host = switch authorization {
         case "Bearer sk-sp-test-key": "token-plan.maas.qianwenaiapi.com"
         case "Bearer test-key": "example.cn-beijing.maas.aliyuncs.com"
@@ -92,10 +120,14 @@ private final class QwenFixture: URLProtocol, @unchecked Sendable {
         case "Bearer missing": (200, #"{"output":{}}"#)
         default: (200, #"{"output":{"text":"测试成功。"}}"#)
         }
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+        respond(status: status, json: result)
+    }
+
+    private func respond(status: Int, json: String) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(result.utf8))
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
