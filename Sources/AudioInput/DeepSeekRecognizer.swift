@@ -63,7 +63,7 @@ struct DeepSeekRecognizer {
             throw AudioInputError("DeepSeek ASR 响应缺少转写文本。")
         }
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AudioInputError("未识别到语音。")
+            throw AudioInputError("未识别到语音。", noSpeech: true)
         }
         return result.text
     }

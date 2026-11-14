@@ -104,7 +104,7 @@ struct QwenRecognizer {
             throw AudioInputError("Qwen ASR response did not contain output.text\(context).")
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AudioInputError("No speech was recognized.")
+            throw AudioInputError("No speech was recognized.", noSpeech: true)
         }
         return text
     }

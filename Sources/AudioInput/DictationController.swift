@@ -83,12 +83,11 @@ final class DictationController {
             do {
                 let text = try await recognize(samples)
                 try Task.checkCancellation()
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw AudioInputError("No speech was recognized.")
-                }
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 state = .writing
                 try await insert(text)
             } catch {
+                if let error = error as? AudioInputError, error.noSpeech { return }
                 if !Task.isCancelled { reportError?(error.localizedDescription) }
             }
         }

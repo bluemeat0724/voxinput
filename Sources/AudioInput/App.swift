@@ -125,6 +125,16 @@ final class App: NSObject, NSApplicationDelegate {
                 throw AudioInputError("Late Command interruption or paste failure was handled incorrectly.")
             }
             print("Late Command interruption and paste error check passed.")
+            reportedError = nil
+            guard let silent = controller.transcribe([4]), let silentResult = await events.next() else {
+                throw AudioInputError("Self-check could not simulate silent dictation.")
+            }
+            silentResult.resume(returning: "")
+            await silent.value
+            guard reportedError == nil, controller.state == .idle else {
+                throw AudioInputError("Silent dictation was incorrectly reported as a failure.")
+            }
+            print("Silent dictation check passed.")
             try await TextInserter.selfCheck()
             print("Editable input and clipboard fallback check passed.")
             try AudioRecorder.selfCheck()
