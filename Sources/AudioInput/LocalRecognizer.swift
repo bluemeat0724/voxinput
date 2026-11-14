@@ -94,6 +94,11 @@ actor LocalRecognizer {
         coreML = SenseVoiceCoreML(directory: directory)
     }
 
+    func needsPreparation() -> Bool {
+        if preparation != nil { return true }
+        return kind == .senseVoiceCoreML && !coreMLPrepared && !coreMLFailed && kind.isInstalled(in: directory)
+    }
+
     @discardableResult
     func prepare() -> Task<Void, Never>? {
         if let preparation { return preparation }

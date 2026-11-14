@@ -10,13 +10,14 @@ let libraries = [
 ]
 
 let package = Package(
-    name: "AudioInput",
+    name: "VoxInput",
     platforms: [.macOS(.v13)],
     targets: [
         .systemLibrary(name: "CSherpaOnnx"),
         .executableTarget(
-            name: "AudioInput",
+            name: "VoxInput",
             dependencies: ["CSherpaOnnx"],
+            path: "Sources/AudioInput",
             linkerSettings: [
                 .unsafeFlags(libraries.flatMap { ["-Xlinker", "\(sherpaLib)/lib\($0).a"] }),
                 .linkedLibrary("c++"),

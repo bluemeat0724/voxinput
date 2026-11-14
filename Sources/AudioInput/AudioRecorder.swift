@@ -12,6 +12,8 @@ final class AudioRecorder {
     private var recordingID: UUID?
     private var recovery: Task<Void, Never>?
     private var restarts = 0
+    private var lastLevel: TimeInterval = 0
+    var onLevel: (@MainActor (Float) -> Void)?
 
     func start(interrupted: @escaping @MainActor @Sendable () -> Void) throws {
         let engine = AVAudioEngine()
@@ -21,6 +23,16 @@ final class AudioRecorder {
         let id = UUID()
         recordingID = id
         restarts = 0
+        lastLevel = 0
+        capture.setLevelHandler { [weak self] rms in
+            Task { @MainActor in
+                guard let self, self.recordingID == id else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - self.lastLevel >= 0.1 else { return }
+                self.lastLevel = now
+                self.onLevel?(min(1, rms * 4))
+            }
+        }
         deviceChange = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
         ) { [weak self] _ in
@@ -80,7 +92,9 @@ final class AudioRecorder {
         tappedInput = nil
         engine = nil
         let samples = capture?.finish() ?? []
+        capture?.setLevelHandler(nil)
         capture = nil
+        onLevel = nil
         return samples
     }
 
@@ -145,6 +159,11 @@ final class AudioRecorder {
         private let limit = sampleRate * maxSeconds
         private var samples: [Float] = []
         private var finished = false
+        private var levelHandler: (@Sendable (Float) -> Void)?
+
+        func setLevelHandler(_ handler: (@Sendable (Float) -> Void)?) {
+            lock.withLock { levelHandler = handler }
+        }
 
         func append(_ buffer: AVAudioPCMBuffer) {
             lock.withLock {
@@ -168,6 +187,15 @@ final class AudioRecorder {
                 }
                 let count = min(Int(output.frameLength), limit - samples.count)
                 samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
+                if count > 0 {
+                    var sum: Float = 0
+                    for index in 0..<count {
+                        let sample = channel[index]
+                        sum += sample * sample
+                    }
+                    let rms = (sum / Float(count)).squareRoot()
+                    levelHandler?(rms)
+                }
             }
         }
 

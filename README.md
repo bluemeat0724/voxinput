@@ -1,42 +1,38 @@
-# AudioInput
+# VoxInput
 
-macOS 菜单栏语音输入。按全局快捷键录音，结束后将转写写入当前输入框。没有可编辑的输入框时，结果会自动复制到剪贴板。
+Mac 语音输入工具。按下快捷键说话，转写后将文字输入当前输入框；无法自动输入时复制到剪贴板。
 
-## 安装和使用
+## 功能
 
-适用于 Apple Silicon Mac（macOS 13 或更新版本）。从 [GitHub Releases](https://github.com/bluemeat0724/audio_input/releases) 下载 DMG，将 AudioInput 拖入「应用程序」。发布包使用本地证书签名，未经过 Apple 公证。
+按全局快捷键录音，结束后将转写写入当前输入框。没有可编辑的输入框时，结果会复制到剪贴板。识别可以使用本机模型，也可以选用已配置的云端服务。
 
-首次打开后，按提示授予麦克风和辅助功能权限。默认按 `Control–Option–空格` 开始录音，再按一次结束。录音或识别期间可按 Esc 取消。开启后没有说话会静默回到空闲，不提示失败。空闲菜单显示上一次非空识别文本，可复制到剪贴板或清空；退出后不再保留。菜单栏可修改快捷键，「服务设置」可切换按住说话模式。
+本地听写完成后，如果已配置补充服务，可以在按键切换模式下双击快捷键，或使用菜单「用补充服务重新识别」，把同一段录音交给线上服务。结果不同时，应用会在仍能对上原位置的前提下尝试替换。底部会显示简短状态浮层，可拖开以免挡住输入框。
 
-## 识别来源
+## 系统要求与安装
 
-- **本地模型**。macOS 14 起默认使用 SenseVoice Small Core ML INT8，并开启数字格式化和标点（ITN）。在「服务设置 → 本地模型」可下载模型、指定目录，或手动选择 SenseVoice ONNX INT8 和 Qwen3-ASR 0.6B INT8。Core ML 在进入本地模式后后台预热，预热期间、模型缺失或识别失败时使用已安装的 SenseVoice ONNX。macOS 13 默认使用 ONNX。
-- **千问 Token Plan / 按量付费**。填写对应的 API Key 和 Base URL，两者均使用 `qwen-audio-3.0-asr-flash`。
-- **DeepSeek ASR**。填写 DeepSeek API Key，使用官方接口。
+适用于 Apple Silicon Mac，系统为 macOS 13 或更新版本。从本仓库的 [GitHub Releases](https://github.com/bluemeat0724/voxinput/releases) 下载预发行磁盘映像 `VoxInput-0.4.0-macOS-arm64.dmg`，打开后把其中的 VoxInput.app 拖入「应用程序」。发布包使用本地证书签名，未经 Apple 公证。可用随附的 `.sha256` 文件核对下载。
 
-各来源都可以用「测试转写」查看示例音频的转写结果和耗时。云端测试会把示例音频发送到所选服务。
+v0.1.0、v0.2.0 和 v0.3.0 仍保留在 Releases 中。那些预发行包的资产文件名是 `AudioInput-*.dmg`，打开后得到的是 AudioInput.app。不要把旧的 AudioInput.app 和新的 VoxInput.app 同时放在「应用程序」里。两者的 Bundle ID 都是 `local.audio-input`，并排安装会在 Finder 中出现两个应用。从 AudioInput.app 换成 VoxInput.app 后，系统仍可能再次询问麦克风、辅助功能或输入监控权限。这条升级路径尚未按发行安装步骤单独实测。
 
-## 本地构建
+## 开始使用
 
-使用 Swift 6 工具链。签名身份只需创建一次，重新打包前先退出 AudioInput。
+1. 打开 VoxInput，按提示允许麦克风和辅助功能。若快捷键使用单独的 Command 键，还需要输入监控权限。
+2. 在「服务设置」中先准备识别来源：下载或指定本地模型，或填写并保存云端服务配置。
+3. 把焦点放到要输入的位置，按默认快捷键 Control-Option-空格开始录音，再按一次结束。
+4. 需要改用来源、配置补充服务，或做「测试转写」时，也先完成配置再录音或测试。对云端来源使用「测试转写」，使用云端识别，或触发补充识别时，音频会发送到所选服务。
 
-```sh
-sh scripts/setup.sh
-sh scripts/create-signing-identity.sh
-sh scripts/build-app.sh
-.build/AudioInput.app/Contents/MacOS/AudioInput --self-check
-open .build/AudioInput.app
-```
+## 常用操作
 
-随包示例音频「你好」由 Luilui6666 为 Lingua Libre 录制，采用 CC0。 [音频来源和许可](https://commons.wikimedia.org/wiki/File:LL-Q9192_(cmn)-Luilui6666-%E4%BD%A0%E5%A5%BD.wav)
+录音、识别或补充识别期间按 Esc 取消。开启后没有说出可识别的语音时，应用会静默回到空闲，不提示失败。空闲菜单可复制或清空上一次非空识别文本，退出后不再保留。菜单栏可以修改快捷键。「服务设置」可以把触发方式改成按住说话，也可以选择补充服务，并开关边缘光效。状态浮层默认在屏幕底部居中，可以用鼠标拖到别处，位置会记住。
 
-下面的命令用同一个模型连续转写多段 16 kHz 单声道 PCM WAV。
+## 隐私与限制
 
-```sh
-AUDIO_INPUT_LOCAL_MODEL=qwen3-asr-0.6b-int8 \
-  .build/AudioInput.app/Contents/MacOS/AudioInput --transcribe-batch first.wav second.wav
-```
+录音最长 120 秒。使用云端识别、对云端来源点击「测试转写」，或触发补充识别时，音频会离开本机。不能保证所有应用都能自动写入或自动替换。发布包未经公证，系统可能在其他电脑上阻止打开。补充识别默认关闭。它不会改写你后来手动改过的文字，也不会在无法证明安全时强行替换。
 
-每行 JSON 含路径、转写、实际使用的模型和识别耗时（秒）。首段包含模型加载。显式选择 Core ML 用 `AUDIO_INPUT_LOCAL_MODEL=sensevoice-small-coreml-int8`，选择 ONNX 用 `AUDIO_INPUT_LOCAL_MODEL=sensevoice-small`。`AUDIO_INPUT_USE_ITN=0` 关闭 SenseVoice 的 ITN。可用 `AUDIO_INPUT_MODEL_DIR` 指定自定义模型目录。
+你已在本机真实输入框中确认：本地听写写入成功后，用补充服务双击重识别，并成功替换原文。这是你的实测，不是注入自检，也不能推广为所有应用都能替换。拖动浮层是否抢焦点、在多屏或不同分辨率下的观感，以及从「应用程序」里的 AudioInput.app 升级的完整步骤，仍未单独做发行验收。
 
-用 `--verify-coreml SHORT_WAV LONG_WAV` 可通过听写控制器复测预热期间出字、Core ML 就绪后出字和 120 秒转写。短句需包含「你好」，长音频为正好 120 秒且末尾为「你好」。
+## 更多文档
+
+- [产品与系统设计](docs/design.md)
+- [界面与状态](docs/ui.md)
+- [构建与验证](docs/development.md)

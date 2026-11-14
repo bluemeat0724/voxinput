@@ -10,3 +10,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Local evaluation notes may contain private transcripts; keep untracked
+docs/local-model-evaluation.md

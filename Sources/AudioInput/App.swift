@@ -24,11 +24,22 @@ final class App: NSObject, NSApplicationDelegate {
     private static let localModelKey = "localModel"
     private static let senseVoiceITNKey = "senseVoiceUseITN"
     private static let coreMLDefaultsKey = "didSetCoreMLDefaults"
+    private static let supplementSourceKey = "supplementSource"
     private var settings: RecognitionSettings?
     private var source = Source.local
     private var mode = Configuration.Mode.toggle
+    private var recordingMode = Configuration.Mode.toggle
+    private var supplement: Source?
     private var cloudReady = false
     private var quitAfterWriting = false
+    private let inserter = TextInserter()
+    private let refineStore = RefineTakeStore()
+    private lazy var feedback = FeedbackPresenter(preferences: preferences)
+    private var feedbackSession: UInt64 = 0
+    private var announceCancel = true
+    private var activeRefine: RefineTakeStore.Lease?
+    private var secondPress: Task<Void, Never>?
+    private var awaitingSecondPress = false
 
     static func main() {
         let arguments = CommandLine.arguments
@@ -56,8 +67,8 @@ final class App: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let appItem = NSMenuItem()
         menu.addItem(appItem)
-        let appMenu = NSMenu(title: "AudioInput")
-        appMenu.addItem(withTitle: "退出 AudioInput", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let appMenu = NSMenu(title: "VoxInput")
+        appMenu.addItem(withTitle: "退出 VoxInput", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -97,6 +108,7 @@ final class App: NSObject, NSApplicationDelegate {
             }, insert: { text in
                 inserted.append(text)
                 if text == failedPaste { throw AudioInputError(pasteError) }
+                return .copiedToClipboard
             })
             controller.reportError = { reportedError = $0 }
             controller.transcriptChanged = { transcripts.append($0) }
@@ -158,6 +170,17 @@ final class App: NSObject, NSApplicationDelegate {
             print("Shortcut capture check passed.")
             try await QwenRecognizer.selfCheck()
             print("Qwen and DeepSeek request and response checks passed.")
+            try await InsertionSafety.selfCheck()
+            try await InsertionSafety.selfCheckDirectedPaste()
+            try RefineGesture.selfCheck()
+            try await RefineTakeStore.selfCheck()
+            try await SupplementRecognition.selfCheck()
+            try StatusMenu.selfCheck()
+            try FeedbackState.selfCheck()
+            try StatusOverlayLayout.selfCheck()
+            try ScreenGlowPolicy.selfCheck()
+            try FeedbackPresenter.selfCheck()
+            print("Supplement refine, expiry, gesture, insertion-safety, and feedback checks passed.")
             return
         }
         if arguments.count == 4, arguments[1] == "--verify-coreml" {
@@ -184,6 +207,7 @@ final class App: NSObject, NSApplicationDelegate {
                 return text
             }, insert: { text in
                 inserted = text
+                return .copiedToClipboard
             })
             controller.reportError = { error = $0 }
             for (label, samples) in [("first-short", short), ("ready-short", short), ("120s", long)] {
@@ -228,7 +252,7 @@ final class App: NSObject, NSApplicationDelegate {
             return
         }
         guard (3...4).contains(arguments.count), command == "--transcribe" else {
-            throw AudioInputError("Usage: AudioInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, or --self-check")
+            throw AudioInputError("Usage: VoxInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, or --self-check")
         }
         let samples = try LocalRecognizer.readWAV(arguments[2])
         let sourceName = env["AUDIO_INPUT_SOURCE"] ?? "local"
@@ -280,7 +304,7 @@ final class App: NSObject, NSApplicationDelegate {
         do {
             source = Source(rawValue: preferences.string(forKey: "source") ?? "") ?? .local
             mode = Configuration.Mode(rawValue: preferences.string(forKey: "mode") ?? "") ?? .toggle
-            preferences.register(defaults: [Self.senseVoiceITNKey: true])
+            preferences.register(defaults: [Self.senseVoiceITNKey: true, ScreenGlow.enabledKey: true])
             if LocalModel.preferred == .senseVoiceCoreML, !preferences.bool(forKey: Self.coreMLDefaultsKey) {
                 preferences.set(LocalModel.preferred.rawValue, forKey: Self.localModelKey)
                 preferences.set(true, forKey: Self.senseVoiceITNKey)
@@ -290,36 +314,15 @@ final class App: NSObject, NSApplicationDelegate {
                LocalModel.supported.contains(selection) {
                 localKind = selection
             }
-            let inserter = TextInserter()
+            if let raw = preferences.string(forKey: Self.supplementSourceKey),
+               let stored = Source(rawValue: raw), stored != .local {
+                supplement = stored
+            }
             let controller = DictationController(recognize: localRecognition, insert: inserter.insert)
-            var recordingMode = mode
+            recordingMode = mode
             let shortcut = try HotKey(changed: { [weak self, weak controller] pressed in
                 guard let self, let controller else { return }
-                if controller.state == .recording {
-                    if pressed == (recordingMode == .toggle) { controller.stop() }
-                } else if pressed && controller.state == .idle {
-                    if self.statusMenu?.editingShortcut == true {
-                        self.statusMenu?.previewActiveShortcut()
-                        return
-                    }
-                    guard self.settings?.isEditing != true else { return }
-                    if self.source == .local && !self.localAvailable {
-                        self.openSettings(.local)
-                        return
-                    }
-                    if self.source != .local && !self.cloudReady {
-                        self.openSettings(self.source, selectAfterSave: true)
-                        return
-                    }
-                    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-                        self.reportError("请在系统设置中允许 AudioInput 访问麦克风。")
-                        return
-                    }
-                    recordingMode = self.mode
-                    self.statusMenu?.setError(nil)
-                    controller.start()
-                    if controller.state == .recording { inserter.prepareFocusedApplication() }
-                }
+                self.handleShortcut(pressed: pressed, controller: controller)
             }, cancel: { [weak controller] in controller?.cancel() },
                interruptRecording: { [weak controller] in controller?.cancel(recordingOnly: true) })
             shortcut.holdCommand = mode == .hold
@@ -342,10 +345,42 @@ final class App: NSObject, NSApplicationDelegate {
                 self.preferences.set(shortcut.name, forKey: "hotKey")
                 self.log.info("Shortcut: \(shortcut.name, privacy: .public).")
                 self.refreshMenu()
-            })
+            }, startRefine: { [weak self] in self?.requestRefine() })
             self.statusMenu = statusMenu
+            feedback.onChange = { [weak self] _ in self?.refreshMenu() }
+            statusMenu.revealError = { [weak self] message in
+                self?.feedback.present(.notice(title: "听写未完成", detail: message, blocking: false))
+            }
+            refineStore.onAvailabilityChange = { [weak self] in self?.refreshMenu() }
             controller.transcriptChanged = { [weak statusMenu] text in
+                statusMenu?.setNotice(nil)
                 statusMenu?.setLastTranscript(text)
+            }
+            controller.onCancelled = { [weak self] in
+                guard let self, self.announceCancel else { return }
+                self.feedback.present(.cancelled, generation: self.feedbackSession)
+            }
+            controller.completed = { [weak self] samples, text, outcome in
+                guard let self else { return }
+                let credential: InsertionCredential?
+                switch outcome {
+                case .confirmed(let value):
+                    credential = value
+                    self.feedback.present(.pasted, generation: self.feedbackSession, glow: .completed)
+                case .copiedToClipboard:
+                    credential = nil
+                    self.feedback.present(.copiedToClipboard, generation: self.feedbackSession)
+                case .submitted:
+                    credential = nil
+                    self.feedback.present(.pasteSubmitted, generation: self.feedbackSession)
+                case .unverified:
+                    credential = nil
+                    self.feedback.present(.pasteSubmitted, generation: self.feedbackSession)
+                }
+                if self.source == .local {
+                    self.refineStore.record(samples: samples, transcript: text, credential: credential)
+                }
+                self.log.info("Insert: outcome=\(Self.insertLog(outcome), privacy: .public)")
             }
             do { try shortcut.setShortcut(preferences.string(forKey: "hotKey") ?? Configuration.defaultHotKey) }
             catch { reportError(error.localizedDescription) }
@@ -362,20 +397,34 @@ final class App: NSObject, NSApplicationDelegate {
             refreshMenu()
             controller.stateChanged = { [weak self, weak shortcut] state in
                 self?.log.info("State: \(state.rawValue, privacy: .public)")
+                self?.presentControllerState(state)
                 self?.refreshMenu()
-                if let status = shortcut?.setCancelEnabled(state == .recording || state == .recognizing),
+                if let status = shortcut?.setCancelEnabled(state == .recording || state == .recognizing || state == .refining),
                    status != noErr {
                     self?.log.error("Could not register Esc (\(status)).")
                 }
-                if state == .idle, let self, self.quitAfterWriting {
-                    self.quitAfterWriting = false
-                    NSApp.terminate(nil)
+                if state == .idle, let self {
+                    if let lease = self.activeRefine {
+                        self.refineStore.release(lease)
+                        self.activeRefine = nil
+                    }
+                    if self.quitAfterWriting {
+                        self.quitAfterWriting = false
+                        NSApp.terminate(nil)
+                    }
                 }
             }
             controller.reportError = { [weak self] message in self?.reportError(message) }
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             if !AXIsProcessTrustedWithOptions(options) {
-                log.error("Grant AudioInput Accessibility access to paste into other apps.")
+                log.error("Grant VoxInput Accessibility access to paste into other apps.")
+                feedback.present(
+                    .notice(
+                        title: "需要辅助功能权限",
+                        detail: "请在系统设置中允许 VoxInput 使用辅助功能，以便把识别结果写入其他应用。",
+                        blocking: true
+                    )
+                )
             } else {
                 log.info("Accessibility access granted.")
             }
@@ -414,8 +463,24 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     private var localRecognition: ([Float]) async throws -> String {
-        { [localModel, preferences] samples in
-            await localModel.prepare()
+        { [weak self, localModel, preferences] samples in
+            if let self, await localModel.needsPreparation() {
+                let session = self.feedbackSession
+                let modelTitle = self.localKind.title
+                await MainActor.run {
+                    self.feedback.present(.preparingModel(modelTitle: modelTitle), generation: session)
+                }
+                await localModel.prepare()?.value
+                await MainActor.run {
+                    guard self.feedbackSession == session, self.controller?.state == .recognizing else { return }
+                    self.feedback.present(
+                        FeedbackState.recognizingKind(source: .local, localModelTitle: self.localKind.title),
+                        generation: session
+                    )
+                }
+            } else {
+                await localModel.prepare()?.value
+            }
             return try await localModel.recognize(samples, useITN: preferences.bool(forKey: Self.senseVoiceITNKey))
         }
     }
@@ -452,6 +517,7 @@ final class App: NSObject, NSApplicationDelegate {
                 try profile.save(source)
                 if select || source == self.source { self.applySource(source, cloud: recognizer) }
             }, onModeChange: { [weak self] mode in
+                self?.cancelSecondPress()
                 self?.mode = mode
                 self?.shortcut?.holdCommand = mode == .hold
                 self?.shortcut?.interruptCommandGesture()
@@ -473,25 +539,234 @@ final class App: NSObject, NSApplicationDelegate {
                 self.refreshMenu()
             }, onModelInstalled: { [weak self] in
                 self?.prepareLocalModel()
+            }, supplement: supplement, onSupplementChange: { [weak self] source in
+                guard let self else { return }
+                self.supplement = source
+                self.preferences.set(source?.rawValue, forKey: Self.supplementSourceKey)
+                self.refreshMenu()
             })
         }
         settings?.open(source, selectAfterSave: selectAfterSave)
     }
 
+    private static func insertLog(_ outcome: InsertionOutcome) -> String {
+        switch outcome {
+        case .confirmed: "pasted"
+        case .copiedToClipboard: "copied"
+        case .submitted(let reason): "submitted reason=\(reason.rawValue)"
+        case .unverified(let reason): "unverified reason=\(reason.rawValue)"
+        }
+    }
+
+    private func presentControllerState(_ state: DictationController.State) {
+        switch state {
+        case .idle, .recording:
+            break
+        case .recognizing:
+            feedback.present(FeedbackState.recognizingKind(source: source, localModelTitle: localKind.title),
+                             generation: feedbackSession, glow: .recordingStopped)
+        case .refining:
+            feedback.present(FeedbackState.refiningKind(serviceTitle: supplement?.title), generation: feedbackSession)
+        case .writing:
+            feedback.present(.writing(.submittingPaste), generation: feedbackSession)
+        }
+    }
+
     private func reportError(_ message: String) {
         log.error("\(message, privacy: .public)")
         statusMenu?.setError(message)
+        let title: String
+        if message.contains("麦克风") {
+            title = "需要麦克风权限"
+        } else if message.contains("辅助功能") {
+            title = "需要辅助功能权限"
+        } else if message.contains("没有可重新识别") || message.contains("保留时间已过") {
+            title = "没有可补充的录音"
+        } else if message.contains("未识别到语音") {
+            title = "未识别到语音"
+        } else {
+            title = "识别失败"
+        }
+        feedback.present(.notice(title: title, detail: nil, blocking: false))
         refreshMenu()
     }
 
     private func refreshMenu() {
         guard let controller, let shortcut else { return }
-        statusMenu?.update(state: controller.state, source: source, localModel: localKind, hotKey: shortcut.name)
+        statusMenu?.update(state: controller.state, source: source, localModel: localKind,
+                           hotKey: shortcut.name, canRefine: canRefine, supplementTitle: supplement?.title,
+                           feedback: feedback.current)
+    }
+
+    private var canRefine: Bool {
+        source == .local && controller?.state == .idle && supplement != nil && refineStore.isAvailable
+    }
+
+    private func handleShortcut(pressed: Bool, controller: DictationController) {
+        let decision = RefineGesture.decision(
+            mode: controller.state == .recording ? recordingMode : mode,
+            state: controller.state,
+            refinable: canRefine,
+            pressed: pressed,
+            awaitingSecondPress: awaitingSecondPress
+        )
+        switch decision {
+        case .ignore:
+            return
+        case .stopRecording:
+            cancelSecondPress()
+            controller.stop()
+        case .waitForSecondPress:
+            awaitingSecondPress = true
+            secondPress = Task { [weak self, weak controller] in
+                do { try await Task.sleep(for: RefineGesture.window) } catch { return }
+                guard let self, let controller, self.awaitingSecondPress, controller.state == .idle else { return }
+                self.cancelSecondPress()
+                self.startRecording(controller: controller)
+            }
+        case .refine:
+            cancelSecondPress()
+            requestRefine()
+        case .startRecording:
+            cancelSecondPress()
+            startRecording(controller: controller)
+        }
+    }
+
+    private func startRecording(controller: DictationController) {
+        if statusMenu?.editingShortcut == true {
+            statusMenu?.previewActiveShortcut()
+            return
+        }
+        guard settings?.isEditing != true else { return }
+        if source == .local && !localAvailable {
+            openSettings(.local)
+            return
+        }
+        if source != .local && !cloudReady {
+            openSettings(source, selectAfterSave: true)
+            return
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            reportError("请在系统设置中允许 VoxInput 访问麦克风。")
+            return
+        }
+        refineStore.clear()
+        recordingMode = mode
+        statusMenu?.setError(nil)
+        statusMenu?.setNotice(nil)
+        feedbackSession = feedback.beginSession()
+        controller.start()
+        if controller.state == .recording {
+            inserter.prepareFocusedApplication()
+            feedback.present(.recording, generation: feedbackSession, glow: .recordingStarted)
+        }
+    }
+
+    private func requestRefine() {
+        cancelSecondPress()
+        guard controller?.state == .idle else { return }
+        if statusMenu?.editingShortcut == true || settings?.isEditing == true { return }
+        guard source == .local else {
+            reportError("补充识别仅适用于本地听写结果。")
+            return
+        }
+        guard let started = refineStore.begin() else {
+            reportError("没有可重新识别的本地录音，或保留时间已过。")
+            refreshMenu()
+            return
+        }
+        let service = supplement?.rawValue ?? "none"
+        let recognizer: ([Float]) async throws -> String
+        do {
+            let loaded = try SupplementRecognition.loadRecognizer(supplement)
+            recognizer = { [weak self] samples in
+                do {
+                    let text = try await loaded(samples)
+                    let kind = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "empty" : "text"
+                    self?.log.info("Supplement: service=\(service, privacy: .public) returned=\(kind, privacy: .public)")
+                    return text
+                } catch is CancellationError {
+                    self?.log.info("Supplement: service=\(service, privacy: .public) cancelled")
+                    throw CancellationError()
+                } catch let error as AudioInputError where error.noSpeech {
+                    self?.log.info("Supplement: service=\(service, privacy: .public) returned=empty")
+                    throw error
+                } catch {
+                    self?.log.info("Supplement: service=\(service, privacy: .public) failed")
+                    throw error
+                }
+            }
+        } catch {
+            log.info("Supplement: service=\(service, privacy: .public) failed")
+            refineStore.release(started.1)
+            reportError(error.localizedDescription)
+            refreshMenu()
+            return
+        }
+        statusMenu?.setError(nil)
+        statusMenu?.setNotice(nil)
+        feedbackSession = feedback.beginSession()
+        log.info("Supplement: service=\(service, privacy: .public) started")
+        activeRefine = started.1
+        let session = feedbackSession
+        let task = controller?.refine(started.0.samples, recognize: recognizer) { [weak self] text in
+            guard let self else { return }
+            var replacement = ReplacementResult(outcome: .failed(.notSafe), path: .axSelectedText)
+            let outcome = await SupplementRecognition.apply(
+                text, lease: started.1, take: started.0, store: self.refineStore
+            ) { credential, value in
+                self.feedback.present(.writing(.confirmingReplace), generation: session)
+                replacement = await self.inserter.replace(credential, with: value)
+                return replacement.outcome
+            }
+            if self.activeRefine == started.1 { self.activeRefine = nil }
+            switch outcome {
+            case .unchanged:
+                self.statusMenu?.setNotice("识别结果一致")
+                self.feedback.present(.supplementUnchanged, generation: session)
+                self.log.info("Replace: service=\(service, privacy: .public) comparison=same outcome=unchanged")
+            case .replaced:
+                self.statusMenu?.setLastTranscript(text)
+                self.statusMenu?.setNotice("已用补充结果替换")
+                self.feedback.present(.supplementReplaced, generation: session, glow: .completed)
+                self.log.info("Replace: service=\(service, privacy: .public) comparison=different outcome=\(replacement.logCode, privacy: .public)")
+            case .submitted:
+                self.statusMenu?.setLastTranscript(text)
+                self.statusMenu?.setNotice("已提交替换")
+                self.feedback.present(.supplementSubmitted, generation: session)
+                self.log.info("Replace: service=\(service, privacy: .public) comparison=different outcome=\(replacement.logCode, privacy: .public)")
+            case .degraded:
+                self.statusMenu?.setLastTranscript(text)
+                self.statusMenu?.setNotice("未替换")
+                self.feedback.present(.supplementSkipped, generation: session)
+                self.log.info("Replace: service=\(service, privacy: .public) comparison=different outcome=\(replacement.logCode, privacy: .public)")
+            case .discarded:
+                self.log.info("Supplement: service=\(service, privacy: .public) discarded")
+            }
+            self.refreshMenu()
+        }
+        if task == nil {
+            log.info("Supplement: service=\(service, privacy: .public) discarded")
+            refineStore.release(started.1)
+            activeRefine = nil
+        }
+    }
+
+    private func cancelSecondPress() {
+        awaitingSecondPress = false
+        secondPress?.cancel()
+        secondPress = nil
     }
 
     @objc private func cancelSession() {
+        announceCancel = false
+        cancelSecondPress()
         shortcut?.resetCommandGesture()
+        refineStore.clear()
         controller?.cancel()
+        feedback.hide()
+        announceCancel = true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -501,6 +776,8 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelSecondPress()
+        refineStore.clear()
         controller?.cancel()
         shortcut?.invalidate()
     }

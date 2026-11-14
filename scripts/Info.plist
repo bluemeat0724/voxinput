@@ -5,20 +5,20 @@
     <key>CFBundleIdentifier</key>
     <string>local.audio-input</string>
     <key>CFBundleName</key>
-    <string>AudioInput</string>
+    <string>VoxInput</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>CFBundleExecutable</key>
-    <string>AudioInput</string>
+    <string>VoxInput</string>
     <key>CFBundleIconFile</key>
-    <string>AudioInput.icns</string>
+    <string>VoxInput.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>AudioInput records speech when you use the dictation shortcut.</string>
+    <string>VoxInput records speech when you use the dictation shortcut.</string>
 </dict>
 </plist>

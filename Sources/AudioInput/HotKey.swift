@@ -180,7 +180,7 @@ final class HotKey {
                 return Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
                 if requestPermission && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
-                throw AudioInputError("请在「系统设置 → 隐私与安全性 → 输入监控」允许 AudioInput，然后重试。")
+                throw AudioInputError("请在「系统设置 → 隐私与安全性 → 输入监控」允许 VoxInput，然后重试。")
             }
             guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
                 CFMachPortInvalidate(tap)

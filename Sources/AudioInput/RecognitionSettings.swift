@@ -31,6 +31,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let download = NSButton(title: "下载模型", target: nil, action: nil)
     private let test = NSButton(title: "测试转写", target: nil, action: nil)
     private let localTest = NSButton(title: "测试转写", target: nil, action: nil)
+    private let supplementPicker = NSPopUpButton()
+    private let supplementHint = NSTextField(wrappingLabelWithString: "")
+    private let glow = NSButton(checkboxWithTitle: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
     private let save = NSButton(title: "保存", target: nil, action: nil)
     private let cloud = NSStackView()
     private let local = NSStackView()
@@ -44,6 +47,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let onITNChange: (Bool) -> Void
     private let onLocalModelChange: (LocalModel, URL) throws -> Void
     private let onModelInstalled: () -> Void
+    private let onSupplementChange: (Source?) -> Void
+    private var supplementSource: Source?
     private var source = Source.local
     private var selectOnSave: Source?
     private var testTask: Task<Void, Never>?
@@ -61,7 +66,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
          onModeChange: @escaping (Configuration.Mode) -> Void,
          onITNChange: @escaping (Bool) -> Void,
          onLocalModelChange: @escaping (LocalModel, URL) throws -> Void,
-         onModelInstalled: @escaping () -> Void) {
+         onModelInstalled: @escaping () -> Void,
+         supplement: Configuration.Source?,
+         onSupplementChange: @escaping (Configuration.Source?) -> Void) {
         self.model = model
         self.preferences = preferences
         self.recognizeLocal = recognizeLocal
@@ -70,7 +77,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         self.onITNChange = onITNChange
         self.onLocalModelChange = onLocalModelChange
         self.onModelInstalled = onModelInstalled
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 390),
+        self.supplementSource = supplement
+        self.onSupplementChange = onSupplementChange
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 500),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "服务设置"
@@ -98,6 +107,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         itn.target = self
         itn.action = #selector(changeITN)
         itn.setAccessibilityHelp("仅适用于本地 SenseVoice。关闭后，数字可能以汉字输出。")
+        supplementPicker.target = self
+        supplementPicker.action = #selector(changeSupplement)
+        supplementPicker.setAccessibilityLabel("补充服务")
+        supplementHint.textColor = .secondaryLabelColor
+        supplementHint.maximumNumberOfLines = 4
         key.setAccessibilityLabel("API Key")
         base.setAccessibilityLabel("Base URL")
         for field in [key, base] {
@@ -151,17 +165,25 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             section.spacing = 12
         }
         for view in [form, cloudModel, actions, message] { cloud.addArrangedSubview(view) }
-        for view in [modelRow, directoryActions, modelPath, modelStatus, progress, download, itn, localTest, localTestMessage] {
+        let supplementRow = NSStackView(views: [NSTextField(labelWithString: "补充服务"), supplementPicker])
+        supplementRow.spacing = 8
+        for view in [modelRow, directoryActions, modelPath, modelStatus, progress, download, itn, supplementRow,
+                     supplementHint, localTest, localTestMessage] {
             local.addArrangedSubview(view)
         }
 
         let modeRow = NSStackView(views: [NSTextField(labelWithString: "快捷键触发"), mode])
         modeRow.spacing = 10
+        glow.state = preferences.object(forKey: ScreenGlow.enabledKey) as? Bool == false ? .off : .on
+        glow.target = self
+        glow.action = #selector(changeGlow)
+        glow.setAccessibilityLabel("轻微边缘光效")
+        glow.setAccessibilityHelp("只在录音开始或结束时显示一次低透明边缘光晕，不会全屏闪烁。系统开启“减少动态效果”时会自动跳过。")
         let separator = NSBox()
         separator.boxType = .separator
         let content = NSView()
         window.contentView = content
-        let body = NSStackView(views: [sources, separator, local, cloud, modeRow])
+        let body = NSStackView(views: [sources, separator, local, cloud, modeRow, glow])
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = 15
@@ -182,6 +204,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             modelStatus.widthAnchor.constraint(equalTo: local.widthAnchor),
             modelPath.widthAnchor.constraint(equalTo: local.widthAnchor),
             progress.widthAnchor.constraint(equalTo: local.widthAnchor),
+            supplementHint.widthAnchor.constraint(equalTo: local.widthAnchor),
         ])
     }
 
@@ -226,6 +249,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         cloud.isHidden = source == .local
         guard source != .local else {
             refreshDownload()
+            refreshSupplement()
             return
         }
         save.title = selectOnSave == source ? "保存并切换" : "保存"
@@ -246,9 +270,49 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
 
     @objc private func changeHotKeyMode() { onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold) }
 
+    @objc private func changeGlow() {
+        preferences.set(glow.state == .on, forKey: ScreenGlow.enabledKey)
+    }
+
     @objc private func changeITN() {
         localTestMessage.isHidden = true
         onITNChange(itn.state == .on)
+    }
+
+    @objc private func changeSupplement() {
+        if supplementPicker.indexOfSelectedItem <= 0 {
+            supplementSource = nil
+        } else {
+            supplementSource = (supplementPicker.selectedItem?.representedObject as? String).flatMap(Source.init(rawValue:))
+        }
+        onSupplementChange(supplementSource)
+        refreshSupplement()
+    }
+
+    private func refreshSupplement() {
+        supplementPicker.removeAllItems()
+        supplementPicker.addItem(withTitle: "关闭")
+        var selected = 0
+        var foundCurrent = supplementSource == nil
+        for candidate in Source.allCases where candidate != .local {
+            let saved = (try? CloudProfile.load(candidate)) != nil
+            if saved || candidate == supplementSource {
+                supplementPicker.addItem(withTitle: candidate.title)
+                supplementPicker.lastItem?.representedObject = candidate.rawValue
+                if candidate == supplementSource {
+                    selected = supplementPicker.numberOfItems - 1
+                    foundCurrent = saved
+                }
+            }
+        }
+        supplementPicker.selectItem(at: selected)
+        if supplementPicker.numberOfItems == 1 {
+            supplementHint.stringValue = "请先保存至少一个线上服务，再选择补充服务。补充服务默认关闭，不会改变当前识别来源。"
+        } else if supplementSource != nil, !foundCurrent {
+            supplementHint.stringValue = "无法加载该补充服务配置。请先重新保存后再用。手动触发时会将最近一段本地录音上传到所选服务，默认只在内存中保留 5 分钟。"
+        } else {
+            supplementHint.stringValue = "补充服务默认关闭，不会改变当前识别来源。在切换模式下双击快捷键，或使用菜单中的「用补充服务重新识别」，会将最近一段本地录音上传到所选服务。录音默认只在内存中保留 5 分钟。"
+        }
     }
 
     @objc private func saveProfile() {
@@ -259,6 +323,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             if selectOnSave == source { selectOnSave = nil }
             save.title = "保存"
             message.stringValue = "已保存\(source.title)。"
+            refreshSupplement()
         } catch {
             message.stringValue = error.localizedDescription
         }

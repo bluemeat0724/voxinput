@@ -20,22 +20,28 @@ final class StatusMenu: NSObject {
     }
     private let settings = NSMenuItem(title: "服务设置…", action: #selector(openSettings), keyEquivalent: "")
     private let shortcut = NSMenuItem(title: "修改快捷键…", action: #selector(editShortcut), keyEquivalent: "")
-    private let quit = NSMenuItem(title: "退出 AudioInput", action: #selector(quitApp), keyEquivalent: "q")
+    private let quit = NSMenuItem(title: "退出 VoxInput", action: #selector(quitApp), keyEquivalent: "q")
     private let selectSource: (Configuration.Source) throws -> Void
     private let editRecognition: () -> Void
     private let changeShortcut: (String) throws -> Void
+    private let startRefine: () -> Void
+    private let refine = NSMenuItem(title: "用补充服务重新识别", action: #selector(refineLast), keyEquivalent: "")
     private var hotKey = ""
     private var errorMessage: String?
+    private var notice: String?
     private var transcript = ""
     private var shortcutEditor: ShortcutEditor?
     var editingShortcut: Bool { shortcutEditor?.window?.isKeyWindow == true }
+    var revealError: ((String) -> Void)?
 
     init(selectSource: @escaping (Configuration.Source) throws -> Void,
          editRecognition: @escaping () -> Void,
-         changeShortcut: @escaping (String) throws -> Void) {
+         changeShortcut: @escaping (String) throws -> Void,
+         startRefine: @escaping () -> Void) {
         self.selectSource = selectSource
         self.editRecognition = editRecognition
         self.changeShortcut = changeShortcut
+        self.startRefine = startRefine
         super.init()
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -44,6 +50,9 @@ final class StatusMenu: NSObject {
         menu.addItem(status)
         configureLastTranscript()
         menu.addItem(lastTranscript)
+        refine.target = self
+        refine.isEnabled = false
+        menu.addItem(refine)
         menu.addItem(.separator())
         status.target = self
         for (source, row) in zip(Configuration.Source.allCases, sources) {
@@ -62,21 +71,42 @@ final class StatusMenu: NSObject {
         item.menu = menu
     }
 
-    func update(state: DictationController.State, source: Configuration.Source, localModel: LocalModel, hotKey: String) {
+    static func refiningStatus(serviceTitle: String?) -> String {
+        let name = serviceTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "补充服务"
+        return "正在补充识别 · \(name)"
+    }
+
+    func update(state: DictationController.State, source: Configuration.Source, localModel: LocalModel,
+                hotKey: String, canRefine: Bool, supplementTitle: String? = nil,
+                feedback: FeedbackSnapshot? = nil) {
         self.hotKey = hotKey
-        let (label, symbol) = switch state {
-        case .idle: errorMessage == nil ? ("空闲", "mic") : ("上次听写失败 · 查看原因", "exclamationmark.circle")
-        case .recording: ("正在录音", "mic.fill")
-        case .recognizing: ("正在识别", "waveform")
-        case .writing: ("正在写入", "text.cursor")
-        }
+        let (label, symbol) = {
+            if state == .idle, errorMessage != nil {
+                return ("上次听写失败 · 查看原因", "exclamationmark.circle")
+            }
+            if let feedback, feedback.kind != .hidden {
+                return (feedback.menuTitle, feedback.symbolName)
+            }
+            return switch state {
+            case .idle:
+                if let notice {
+                    (notice, "info.circle")
+                } else {
+                    ("空闲", "mic")
+                }
+            case .recording: ("正在录音", FeedbackState.symbolName(for: .recording))
+            case .recognizing: ("正在识别", FeedbackState.symbolName(for: .recognizing(sourceTitle: "", uploading: false)))
+            case .refining: (Self.refiningStatus(serviceTitle: supplementTitle), FeedbackState.symbolName(for: FeedbackState.refiningKind(serviceTitle: supplementTitle)))
+            case .writing: ("正在输入", FeedbackState.symbolName(for: .writing(.submittingPaste)))
+            }
+        }()
         status.title = label
         status.action = state == .idle && errorMessage != nil ? #selector(showDictationError) : nil
         status.isEnabled = status.action != nil
         let idleIcon = state == .idle && errorMessage == nil ? Self.idleIcon : nil
         item.button?.image = idleIcon ?? NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-        item.button?.setAccessibilityLabel("AudioInput，\(label)")
-        item.button?.toolTip = "AudioInput · \(label)"
+        item.button?.setAccessibilityLabel("VoxInput，\(label)")
+        item.button?.toolTip = "VoxInput · \(label)"
         for (candidate, row) in zip(Configuration.Source.allCases, sources) {
             if candidate == .local { row.title = "本地 · \(localModel.title)" }
             row.state = source == candidate ? .on : .off
@@ -84,10 +114,19 @@ final class StatusMenu: NSObject {
         shortcut.title = hotKey.isEmpty ? "设置快捷键…" : "修改快捷键…   \(HotKey.displayName(hotKey))"
         shortcut.setAccessibilityLabel("修改快捷键，当前：\(HotKey.displayName(hotKey, spoken: true))")
         for row in sources + [settings, shortcut] { row.isEnabled = state == .idle }
+        refine.isEnabled = state == .idle && canRefine
         lastTranscript.isHidden = transcript.isEmpty || state != .idle
     }
 
-    func setError(_ message: String?) { errorMessage = message }
+    func setError(_ message: String?) {
+        errorMessage = message
+        if message != nil { notice = nil }
+    }
+
+    func setNotice(_ message: String?) {
+        notice = message
+        if message != nil { errorMessage = nil }
+    }
 
     func setLastTranscript(_ text: String) {
         transcript = text
@@ -99,7 +138,7 @@ final class StatusMenu: NSObject {
     func previewActiveShortcut() { shortcutEditor?.showCurrentShortcut() }
 
     @objc private func showDictationError() {
-        if let errorMessage { showError("听写失败", AudioInputError(errorMessage)) }
+        if let errorMessage { revealError?(errorMessage) }
     }
 
     @objc private func copyLastTranscript() {
@@ -125,6 +164,8 @@ final class StatusMenu: NSObject {
         do { try selectSource(source) }
         catch { showError("无法切换识别来源", error) }
     }
+
+    @objc private func refineLast() { startRefine() }
 
     @objc private func openSettings() { editRecognition() }
 
@@ -172,5 +213,16 @@ final class StatusMenu: NSObject {
         ])
         lastTranscript.view = content
         lastTranscript.isHidden = true
+    }
+
+    static func selfCheck() throws {
+        let deepSeek = refiningStatus(serviceTitle: Configuration.Source.deepSeek.title)
+        guard deepSeek == "正在补充识别 · DeepSeek ASR" else {
+            throw AudioInputError("The in-progress supplement status should include the configured service name.")
+        }
+        guard refiningStatus(serviceTitle: nil) == "正在补充识别 · 补充服务",
+              refiningStatus(serviceTitle: "") == "正在补充识别 · 补充服务" else {
+            throw AudioInputError("A missing supplement title should still describe the in-progress request.")
+        }
     }
 }

@@ -15,25 +15,29 @@ struct TextInserter {
         _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
-    func insert(_ text: String) async throws {
+    func insert(_ text: String) async throws -> InsertionOutcome {
         try await insert(text, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
                          pasteboard: .general)
     }
 
-    private func insert(_ text: String, frontmostPID: pid_t?, pasteboard: NSPasteboard) async throws {
+    private func insert(_ text: String, frontmostPID: pid_t?, pasteboard: NSPasteboard) async throws -> InsertionOutcome {
         try Task.checkCancellation()
         guard let pid = frontmostPID, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else {
             try Self.copy(text, to: pasteboard)
-            return
+            return .copiedToClipboard
         }
         let app = AXUIElementCreateApplication(pid)
         guard let focus = element(kAXFocusedUIElementAttribute, of: app), isEditable(focus) else {
             try Self.copy(text, to: pasteboard)
-            return
+            return .copiedToClipboard
         }
         guard CGPreflightPostEventAccess() else {
-            throw AudioInputError("macOS denied paste events. Quit AudioInput, reopen the current build, and check its Accessibility permission.")
+            throw AudioInputError("macOS denied paste events. Quit VoxInput, reopen the current build, and check its Accessibility permission.")
         }
+
+        let field = element("AXEditableAncestor", of: focus) ?? focus
+        let valueBefore = stringAttribute(kAXValueAttribute, of: field)
+        let selection = selectedRange(of: field)
 
         let originalChange = pasteboard.changeCount
         var snapshot: [NSPasteboardItem] = []
@@ -64,21 +68,158 @@ struct TextInserter {
         pasteboard.clearContents()
         let staged = pasteboard.setString(text, forType: .string)
         let ownedChange = pasteboard.changeCount
-        if staged {
-            down.postToPid(pid)
-            up.postToPid(pid)
-            // ponytail: paste has no delivery acknowledgment. Test the delay in target apps.
-            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) { done.resume() }
-            }
-        }
-        if pasteboard.changeCount == ownedChange {
-            pasteboard.clearContents()
-            if !snapshot.isEmpty, !pasteboard.writeObjects(snapshot) {
-                throw AudioInputError("Could not restore the clipboard after attempting to paste.")
-            }
-        }
         guard staged else { throw AudioInputError("Could not write to the clipboard.") }
+        down.postToPid(pid)
+        up.postToPid(pid)
+        // Paste has no delivery acknowledgment. Poll accessibility evidence up to a
+        // bound instead of waiting one fixed interval and deciding once.
+        let conclusion = await InsertionConfirmation.confirm(
+            inserted: text, valueBefore: valueBefore, selection: selection,
+            sample: { [self] in
+                self.confirmationSample(pid: pid, focus: focus, field: field, app: app)
+            },
+            afterClipboardHold: {
+                guard pasteboard.changeCount == ownedChange else { return }
+                pasteboard.clearContents()
+                if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
+            }
+        )
+        return Self.outcome(from: conclusion, pid: pid, focus: focus, field: field, text: text)
+    }
+
+    func replace(_ credential: InsertionCredential, with text: String) async -> ReplacementResult {
+        guard AXIsProcessTrusted(),
+              credential.pid != ProcessInfo.processInfo.processIdentifier,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == credential.pid else {
+            return ReplacementResult(outcome: .failed(.notSafe), path: .axSelectedText)
+        }
+        let app = AXUIElementCreateApplication(credential.pid)
+        guard let focus = element(kAXFocusedUIElementAttribute, of: app), isEditable(focus) else {
+            return ReplacementResult(outcome: .failed(.notSafe), path: .axSelectedText)
+        }
+        let field = element("AXEditableAncestor", of: focus) ?? focus
+        guard CFEqual(focus, credential.focus) || CFEqual(field, credential.field),
+              isWritable(kAXSelectedTextRangeAttribute, of: field) else {
+            return ReplacementResult(outcome: .failed(.notSafe), path: .axSelectedText)
+        }
+        var target = InsertionSafety.ReplacementTarget(
+            sameTarget: { [self] in self.isCurrentTarget(credential, app: app, field: field) },
+            currentValue: { [self] in self.stringAttribute(kAXValueAttribute, of: field) },
+            currentSelection: { [self] in self.selectedRange(of: field) },
+            setSelection: { [self] range in self.setSelectedRange(range, of: field) },
+            setSelectedText: { replacement in
+                AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, replacement as CFString) == .success
+            }
+        )
+        let canPaste = CGPreflightPostEventAccess()
+        if canPaste {
+            target.pasteSelectedText = { [self] replacement in
+                await self.pasteReplacement(replacement, into: credential)
+            }
+        }
+        if isWritable(kAXSelectedTextAttribute, of: field) {
+            return await InsertionSafety.replace(
+                original: credential.transcript, replacement: text, range: credential.utf16Range, target: target
+            )
+        }
+        guard canPaste else { return ReplacementResult(outcome: .failed(.notSafe), path: .directedPaste) }
+        return await InsertionSafety.replaceByPaste(
+            original: credential.transcript, replacement: text, range: credential.utf16Range, target: target
+        )
+    }
+
+    private func pasteReplacement(_ text: String, into credential: InsertionCredential) async -> Bool {
+        let pasteboard = NSPasteboard.general
+        let originalChange = pasteboard.changeCount
+        var snapshot: [NSPasteboardItem] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), copy.setData(data, forType: type) else { return false }
+            }
+            snapshot.append(copy)
+        }
+        guard pasteboard.changeCount == originalChange else { return false }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+            return false
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        let app = AXUIElementCreateApplication(credential.pid)
+        guard let focus = element(kAXFocusedUIElementAttribute, of: app) else { return false }
+        let field = element("AXEditableAncestor", of: focus) ?? focus
+        guard isCurrentTarget(credential, app: app, field: field),
+              pasteboard.changeCount == originalChange else { return false }
+        pasteboard.clearContents()
+        let staged = pasteboard.setString(text, forType: .string)
+        let ownedChange = pasteboard.changeCount
+        if staged {
+            down.postToPid(credential.pid)
+            up.postToPid(credential.pid)
+            try? await Task.sleep(for: .seconds(InsertionConfirmation.clipboardHold))
+            if pasteboard.changeCount == ownedChange {
+                pasteboard.clearContents()
+                if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
+            }
+        }
+        return staged
+    }
+
+    private func isCurrentTarget(_ credential: InsertionCredential, app: AXUIElement, field: AXUIElement) -> Bool {
+        guard credential.pid != ProcessInfo.processInfo.processIdentifier,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == credential.pid,
+              let focus = element(kAXFocusedUIElementAttribute, of: app), isEditable(focus) else { return false }
+        let currentField = element("AXEditableAncestor", of: focus) ?? focus
+        return (CFEqual(focus, credential.focus) || CFEqual(currentField, credential.field))
+            && CFEqual(currentField, field)
+    }
+
+    private func setSelectedRange(_ range: NSRange, of field: AXUIElement) -> Bool {
+        var cf = CFRange(location: range.location, length: range.length)
+        guard let axRange = AXValueCreate(.cfRange, &cf) else { return false }
+        return AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, axRange) == .success
+    }
+
+    private func confirmationSample(
+        pid: pid_t, focus: AXUIElement, field: AXUIElement, app: AXUIElement
+    ) -> InsertionConfirmation.Sample {
+        // The focused child element can be replaced after a paste; the editable
+        // ancestor is the stable target. Do not treat that identity change as a
+        // focus change.
+        _ = focus
+        let samePID = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            && pid != ProcessInfo.processInfo.processIdentifier
+        guard samePID,
+              let current = element(kAXFocusedUIElementAttribute, of: app),
+              isEditable(current) else {
+            return .init(sameTarget: false, value: nil, cancelled: Task.isCancelled)
+        }
+        let currentField = element("AXEditableAncestor", of: current) ?? current
+        guard CFEqual(field, currentField) else {
+            return .init(sameTarget: false, value: nil, cancelled: Task.isCancelled)
+        }
+        return .init(
+            sameTarget: true,
+            value: stringAttribute(kAXValueAttribute, of: currentField),
+            cancelled: Task.isCancelled
+        )
+    }
+
+    private static func outcome(
+        from conclusion: InsertionConfirmation.Conclusion,
+        pid: pid_t, focus: AXUIElement, field: AXUIElement, text: String
+    ) -> InsertionOutcome {
+        switch conclusion {
+        case .confirmed(let range):
+            .confirmed(InsertionCredential(pid: pid, focus: focus, field: field, transcript: text, utf16Range: range))
+        case .submitted(let reason):
+            .submitted(reason)
+        case .unverified(let reason):
+            .unverified(reason)
+        case .cancelled:
+            .unverified(.failed)
+        }
     }
 
     private static func copy(_ text: String, to pasteboard: NSPasteboard) throws {
@@ -92,6 +233,20 @@ struct TextInserter {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
+    }
+
+    private func stringAttribute(_ name: String, of element: AXUIElement) -> String? {
+        attribute(name, of: element) as? String
+    }
+
+    private func selectedRange(of element: AXUIElement) -> NSRange? {
+        guard let value = attribute(kAXSelectedTextRangeAttribute, of: element),
+              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(unsafeDowncast(value as AnyObject, to: AXValue.self), .cfRange, &range),
+              range.location >= 0, range.length >= 0,
+              range.location <= Int.max - max(range.length, 0) else { return nil }
+        return NSRange(location: range.location, length: range.length)
     }
 
     private func element(_ name: String, of parent: AXUIElement) -> AXUIElement? {
@@ -145,9 +300,13 @@ struct TextInserter {
         defer { pasteboard.releaseGlobally() }
         try copy("旧内容", to: pasteboard)
         let transcript = "稍后手动粘贴。"
-        try await Self().insert(transcript, frontmostPID: nil, pasteboard: pasteboard)
+        let outcome = try await Self().insert(transcript, frontmostPID: nil, pasteboard: pasteboard)
         guard pasteboard.string(forType: .string) == transcript else {
             throw AudioInputError("Dictation did not copy the transcript when no input was focused.")
         }
+        guard case .copiedToClipboard = outcome else {
+            throw AudioInputError("A clipboard-only insertion must not be treated as a confirmed replacement target.")
+        }
+        try await InsertionConfirmation.selfCheck()
     }
 }
