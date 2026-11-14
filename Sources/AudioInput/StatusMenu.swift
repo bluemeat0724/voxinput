@@ -57,7 +57,7 @@ final class StatusMenu: NSObject {
         item.menu = menu
     }
 
-    func update(state: DictationController.State, source: Configuration.Source, hotKey: String) {
+    func update(state: DictationController.State, source: Configuration.Source, localModel: LocalModel, hotKey: String) {
         self.hotKey = hotKey
         let (label, symbol) = switch state {
         case .idle: errorMessage == nil ? ("空闲", "mic") : ("上次听写失败 · 查看原因", "exclamationmark.circle")
@@ -73,6 +73,7 @@ final class StatusMenu: NSObject {
         item.button?.setAccessibilityLabel("AudioInput，\(label)")
         item.button?.toolTip = "AudioInput · \(label)"
         for (candidate, row) in zip(Configuration.Source.allCases, sources) {
+            if candidate == .local { row.title = "本地 · \(localModel.title)" }
             row.state = source == candidate ? .on : .off
         }
         shortcut.title = hotKey.isEmpty ? "设置快捷键…" : "修改快捷键…   \(HotKey.displayName(hotKey))"

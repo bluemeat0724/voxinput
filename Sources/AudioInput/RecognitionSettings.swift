@@ -15,6 +15,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             }
         }, trackingMode: .selectOne, target: nil, action: nil
     )
+    private let modelPicker = NSPopUpButton()
     private let mode = NSPopUpButton()
     private let itn = NSButton(checkboxWithTitle: "启用数字格式化和标点（ITN）", target: nil, action: nil)
     private let key = NSSecureTextField()
@@ -34,12 +35,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let cloud = NSStackView()
     private let local = NSStackView()
 
-    private var modelDirectory: URL
+    private let preferences: UserDefaults
+    private var model: LocalModel
+    private var modelDirectory: URL { model.directory(in: preferences) }
     private let recognizeLocal: Recognize
     private let onSave: (Source, CloudProfile, @escaping Recognize, Bool) throws -> Void
     private let onModeChange: (Configuration.Mode) -> Void
     private let onITNChange: (Bool) -> Void
-    private let onModelDirectoryChange: (URL) throws -> Void
+    private let onLocalModelChange: (LocalModel, URL) throws -> Void
+    private let onModelInstalled: () -> Void
     private var source = Source.local
     private var selectOnSave: Source?
     private var testTask: Task<Void, Never>?
@@ -51,19 +55,22 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private var pasteMonitor: Any?
     var isEditing: Bool { window?.isKeyWindow == true || window?.attachedSheet?.isKeyWindow == true }
 
-    init(modelDirectory: URL, mode initialMode: Configuration.Mode, useITN: Bool,
+    init(model: LocalModel, preferences: UserDefaults, mode initialMode: Configuration.Mode, useITN: Bool,
          recognizeLocal: @escaping ([Float]) async throws -> String,
          onSave: @escaping (Configuration.Source, CloudProfile, @escaping ([Float]) async throws -> String, Bool) throws -> Void,
          onModeChange: @escaping (Configuration.Mode) -> Void,
          onITNChange: @escaping (Bool) -> Void,
-         onModelDirectoryChange: @escaping (URL) throws -> Void) {
-        self.modelDirectory = modelDirectory
+         onLocalModelChange: @escaping (LocalModel, URL) throws -> Void,
+         onModelInstalled: @escaping () -> Void) {
+        self.model = model
+        self.preferences = preferences
         self.recognizeLocal = recognizeLocal
         self.onSave = onSave
         self.onModeChange = onModeChange
         self.onITNChange = onITNChange
-        self.onModelDirectoryChange = onModelDirectoryChange
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 345),
+        self.onLocalModelChange = onLocalModelChange
+        self.onModelInstalled = onModelInstalled
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 390),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "服务设置"
@@ -75,6 +82,13 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         sources.action = #selector(switchSource)
         sources.setAccessibilityLabel("识别来源配置")
         window.initialFirstResponder = sources
+        modelPicker.addItems(withTitles: LocalModel.supported.map(\.title))
+        modelPicker.selectItem(withTitle: model.title)
+        modelPicker.target = self
+        modelPicker.action = #selector(changeModel)
+        modelPicker.setAccessibilityLabel("离线识别模型")
+        let modelRow = NSStackView(views: [NSTextField(labelWithString: "离线模型"), modelPicker])
+        modelRow.spacing = 8
         mode.addItems(withTitles: ["按一下开始／结束", "按住说话"])
         mode.selectItem(at: initialMode == .toggle ? 0 : 1)
         mode.target = self
@@ -137,7 +151,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             section.spacing = 12
         }
         for view in [form, cloudModel, actions, message] { cloud.addArrangedSubview(view) }
-        for view in [directoryActions, modelPath, modelStatus, progress, download, itn, localTest, localTestMessage] {
+        for view in [modelRow, directoryActions, modelPath, modelStatus, progress, download, itn, localTest, localTestMessage] {
             local.addArrangedSubview(view)
         }
 
@@ -254,7 +268,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         guard testTask == nil else { return }
         let testingLocally = source == .local
         if testingLocally {
-            guard downloadTask == nil, SenseVoiceModel.isInstalled(in: modelDirectory) else { return }
+            guard downloadTask == nil, model.isInstalled(in: modelDirectory) else { return }
         }
         let feedback = testingLocally ? localTestMessage : message
         feedback.isHidden = false
@@ -264,7 +278,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             guard let sample = Bundle.main.url(forResource: "recognition-test", withExtension: "wav") else {
                 throw AudioInputError("找不到随应用附带的测试音频。")
             }
-            let samples = try SenseVoiceRecognizer.readWAV(sample.path)
+            let samples = try LocalRecognizer.readWAV(sample.path)
             feedback.stringValue = "正在转写示例音频…"
             testTask = Task { [weak self, weak feedback] in
                 let started = ProcessInfo.processInfo.systemUptime
@@ -313,7 +327,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     @objc private func chooseModelDirectory() {
         guard downloadTask == nil, testTask == nil, let window else { return }
         let panel = NSOpenPanel()
-        panel.title = "选择 SenseVoice 模型目录"
+        panel.title = "选择\(model.title)模型目录"
         panel.prompt = "选择目录"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -326,17 +340,27 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func resetModelDirectory() { changeModelDirectory(to: Configuration.modelDirectory) }
+    @objc private func resetModelDirectory() { changeModelDirectory(to: model.defaultDirectory) }
+
+    @objc private func changeModel() {
+        let selected = LocalModel.supported[modelPicker.indexOfSelectedItem]
+        changeLocalModel(to: selected, directory: selected.directory(in: preferences))
+    }
 
     private func changeModelDirectory(to directory: URL) {
-        guard downloadTask == nil, testTask == nil, directory != modelDirectory else { return }
+        changeLocalModel(to: model, directory: directory)
+    }
+
+    private func changeLocalModel(to selected: LocalModel, directory: URL) {
+        guard downloadTask == nil, testTask == nil, selected != model || directory != modelDirectory else { return }
         do {
-            try onModelDirectoryChange(directory)
-            modelDirectory = directory
+            try onLocalModelChange(selected, directory)
+            model = selected
             downloadMessage = nil
             localTestMessage.isHidden = true
             refreshDownload()
         } catch {
+            modelPicker.selectItem(withTitle: model.title)
             modelStatus.stringValue = error.localizedDescription
         }
     }
@@ -355,7 +379,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         verifyingDownload = false
         downloadedBytes = 0
         progress.doubleValue = 0
-        downloadTask = Task { [weak self, modelDirectory] in
+        downloadTask = Task { [weak self, model, modelDirectory] in
             let speed = Task { [weak self] in
                 var previousBytes: Int64 = 0
                 var sampledAt = ProcessInfo.processInfo.systemUptime
@@ -369,12 +393,12 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
                     previousBytes = self.downloadedBytes
                     let rate = ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .decimal)
                     let percent = Int(self.progress.doubleValue * 100)
-                    self.modelStatus.stringValue = "正在下载 SenseVoice Small… \(percent)% · \(rate)/s"
+                    self.modelStatus.stringValue = "正在下载 \(model.title)… \(percent)% · \(rate)/s"
                 }
             }
             defer { speed.cancel() }
             do {
-                try await SenseVoiceModel.download(to: modelDirectory) { [weak self] fraction, bytes in
+                try await model.download(to: modelDirectory) { [weak self] fraction, bytes in
                     guard let self, self.downloadID == id, self.downloadTask?.isCancelled == false,
                           !self.verifyingDownload else { return }
                     if let fraction {
@@ -385,6 +409,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
                         self.refreshDownload()
                     }
                 }
+                self?.onModelInstalled()
             } catch where Task.isCancelled {
                 self?.downloadMessage = "下载已取消。"
             } catch {
@@ -398,15 +423,17 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshDownload() {
-        let installed = SenseVoiceModel.isInstalled(in: modelDirectory)
+        let installed = model.isInstalled(in: modelDirectory)
         let downloading = downloadTask != nil
         let cancelling = downloadTask?.isCancelled == true
         let path = (modelDirectory.path as NSString).abbreviatingWithTildeInPath
         modelPath.stringValue = path
         modelPath.toolTip = modelDirectory.path
         modelPath.setAccessibilityLabel("当前模型目录：\(path)")
-        chooseDirectory.isEnabled = !downloading && testTask == nil
-        resetDirectory.isEnabled = chooseDirectory.isEnabled && modelDirectory != Configuration.modelDirectory
+        modelPicker.isEnabled = !downloading && testTask == nil
+        itn.isHidden = !model.supportsITN
+        chooseDirectory.isEnabled = modelPicker.isEnabled
+        resetDirectory.isEnabled = chooseDirectory.isEnabled && modelDirectory != model.defaultDirectory
         localTest.isHidden = !installed || downloading
         localTest.isEnabled = installed && !downloading && testTask == nil
         progress.isHidden = !downloading
@@ -416,14 +443,19 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         download.isHidden = installed && !downloading
         download.isEnabled = !cancelling && (!downloading || !verifyingDownload) && testTask == nil
         download.title = downloading ? "取消下载" : (downloadMessage == nil ? "下载模型" : "重试下载")
+        let archiveSize = ByteCountFormatter.string(fromByteCount: model.downloadBytes, countStyle: .decimal)
         if downloading {
             if cancelling { modelStatus.stringValue = "正在取消下载…" }
             else if verifyingDownload { modelStatus.stringValue = "正在校验并安装模型…" }
-            else { modelStatus.stringValue = "正在下载 SenseVoice Small（约 155 MB）…" }
+            else { modelStatus.stringValue = "正在下载 \(model.title)（约 \(archiveSize)）…" }
         } else if installed {
-            modelStatus.stringValue = "SenseVoice Small 已安装，可离线听写。"
+            modelStatus.stringValue = "\(model.title) 已安装，可离线听写。"
         } else {
-            modelStatus.stringValue = downloadMessage ?? "此目录尚未安装模型。可下载 SenseVoice Small（约 155 MB），或选择已有模型的目录。"
+            if model == .senseVoiceCoreML, LocalModel.senseVoice.isInstalled(in: LocalModel.senseVoice.directory(in: preferences)) {
+                modelStatus.stringValue = downloadMessage ?? "Core ML 尚未安装。下载完成前，听写使用 SenseVoice ONNX。"
+            } else {
+                modelStatus.stringValue = downloadMessage ?? "此目录尚未安装模型。可下载 \(model.title)（约 \(archiveSize)），或选择已有模型的目录。"
+            }
         }
     }
 

@@ -13,10 +13,17 @@ final class App: NSObject, NSApplicationDelegate {
     private var statusMenu: StatusMenu?
     private typealias Source = Configuration.Source
     private let preferences = UserDefaults.standard
-    private var modelDirectory = Configuration.modelDirectory
-    private lazy var localModel = SenseVoiceRecognizer(directory: modelDirectory)
-    private static let modelDirectoryKey = "senseVoiceModelDirectory"
+    private var localKind = LocalModel.preferred
+    private var modelDirectory: URL { localKind.directory(in: preferences) }
+    private var onnxDirectory: URL { LocalModel.senseVoice.directory(in: preferences) }
+    private var localAvailable: Bool {
+        localKind.isInstalled(in: modelDirectory)
+            || (localKind == .senseVoiceCoreML && LocalModel.senseVoice.isInstalled(in: onnxDirectory))
+    }
+    private lazy var localModel = LocalRecognizer(kind: localKind, directory: modelDirectory, fallbackDirectory: onnxDirectory)
+    private static let localModelKey = "localModel"
     private static let senseVoiceITNKey = "senseVoiceUseITN"
+    private static let coreMLDefaultsKey = "didSetCoreMLDefaults"
     private var settings: RecognitionSettings?
     private var source = Source.local
     private var mode = Configuration.Mode.toggle
@@ -121,8 +128,9 @@ final class App: NSObject, NSApplicationDelegate {
             try await TextInserter.selfCheck()
             print("Editable input and clipboard fallback check passed.")
             try AudioRecorder.selfCheck()
-            print("Audio format change check passed.")
-            try await SenseVoiceModel.selfCheck()
+            print("Audio format change and 120-second capture limit checks passed.")
+            try await LocalModel.selfCheck()
+            if #available(macOS 14, *) { try SenseVoiceCoreML.selfCheck() }
             print("Model download progress and directory reuse check passed.")
             guard HotKey.capturedName(keyCode: UInt16(kVK_Space), flags: [.option, .control, .capsLock])
                     == Configuration.defaultHotKey,
@@ -137,17 +145,81 @@ final class App: NSObject, NSApplicationDelegate {
             print("Qwen and DeepSeek request and response checks passed.")
             return
         }
-        guard (3...4).contains(arguments.count), arguments[1] == "--transcribe" else {
-            throw AudioInputError("Usage: AudioInput --transcribe WAV [MODEL_DIRECTORY] or AudioInput --self-check")
+        if arguments.count == 4, arguments[1] == "--verify-coreml" {
+            guard LocalModel.preferred == .senseVoiceCoreML else {
+                throw AudioInputError("Core ML verification requires macOS 14 or later.")
+            }
+            let model = LocalModel.senseVoiceCoreML
+            let directory = try localCommandModel(ProcessInfo.processInfo.environment).1
+            let recognizer = LocalRecognizer(kind: model, directory: directory)
+            guard let preparation = await recognizer.prepare() else {
+                throw AudioInputError("Install SenseVoice Core ML before running this check.")
+            }
+            let short = try LocalRecognizer.readWAV(arguments[2])
+            let long = try LocalRecognizer.readWAV(arguments[3])
+            guard long.count == AudioRecorder.sampleRate * AudioRecorder.maxSeconds else {
+                throw AudioInputError("Provide an exactly 120-second WAV for the long recording check.")
+            }
+            var inserted: String?
+            var error: String?
+            var used: LocalModel?
+            let controller = DictationController(recognize: { samples in
+                let text = try await recognizer.recognize(samples)
+                used = await recognizer.lastModel
+                return text
+            }, insert: { text in
+                inserted = text
+            })
+            controller.reportError = { error = $0 }
+            for (label, samples) in [("first-short", short), ("ready-short", short), ("120s", long)] {
+                if label == "ready-short" { await preparation.value }
+                let started = ProcessInfo.processInfo.systemUptime
+                guard let task = controller.transcribe(samples) else {
+                    throw AudioInputError("The dictation controller did not start.")
+                }
+                await task.value
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                guard let text = inserted, text.contains("你好"), let actual = used, error == nil,
+                      label == "first-short" || actual == .senseVoiceCoreML else {
+                    throw AudioInputError(error ?? "Core ML verification returned an unexpected transcript or backend.")
+                }
+                if label == "120s", !text.hasSuffix("你好。") {
+                    throw AudioInputError("The 120-second fixture lost its final words.")
+                }
+                let row = try JSONSerialization.data(withJSONObject: [
+                    "test": label, "seconds": elapsed, "model": actual.rawValue, "text": text,
+                ])
+                FileHandle.standardOutput.write(row + Data([10]))
+                inserted = nil
+            }
+            return
         }
-        let samples = try SenseVoiceRecognizer.readWAV(arguments[2])
+        let command = arguments[1]
         let env = ProcessInfo.processInfo.environment
+        if arguments.count >= 3, command == "--transcribe-batch" {
+            let (kind, directory) = try localCommandModel(env)
+            let recognizer = LocalRecognizer(kind: kind, directory: directory)
+            let useITN = env["AUDIO_INPUT_USE_ITN"] != "0"
+            for path in arguments.dropFirst(2) {
+                let samples = try LocalRecognizer.readWAV(path)
+                let start = ProcessInfo.processInfo.systemUptime
+                let transcript = try await recognizer.recognize(samples, useITN: useITN)
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let actualModel = await recognizer.lastModel ?? kind
+                let row = try JSONSerialization.data(withJSONObject: ["path": path, "text": transcript,
+                                                                      "seconds": elapsed, "model": actualModel.rawValue])
+                FileHandle.standardOutput.write(row + Data([10]))
+            }
+            return
+        }
+        guard (3...4).contains(arguments.count), command == "--transcribe" else {
+            throw AudioInputError("Usage: AudioInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, or --self-check")
+        }
+        let samples = try LocalRecognizer.readWAV(arguments[2])
         let sourceName = env["AUDIO_INPUT_SOURCE"] ?? "local"
         if arguments.count == 4 || sourceName == "local" {
-            let path = arguments.count == 4 ? arguments[3] : env["AUDIO_INPUT_MODEL_DIR"]
-            let directory = path.map { URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath) }
-                ?? Configuration.modelDirectory
-            print(try await SenseVoiceRecognizer(directory: directory).recognize(samples))
+            let (kind, directory) = try localCommandModel(env, path: arguments.count == 4 ? arguments[3] : nil)
+            print(try await LocalRecognizer(kind: kind, directory: directory).recognize(samples, useITN: env["AUDIO_INPUT_USE_ITN"] != "0"))
             return
         }
         let planKey = env["DASHSCOPE_API_KEY_PLAN"]
@@ -171,14 +243,38 @@ final class App: NSObject, NSApplicationDelegate {
         print(try await recognizer.recognize(samples))
     }
 
+    private static func localCommandModel(_ env: [String: String], path: String? = nil) throws -> (LocalModel, URL) {
+        let directory = (path ?? env["AUDIO_INPUT_MODEL_DIR"])
+            .map { URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true) }
+        let kind: LocalModel
+        if let name = env["AUDIO_INPUT_LOCAL_MODEL"] {
+            guard let selection = LocalModel(rawValue: name), LocalModel.supported.contains(selection) else {
+                let names = LocalModel.supported.map(\.rawValue).joined(separator: ", ")
+                throw AudioInputError("Set AUDIO_INPUT_LOCAL_MODEL to one of: \(names).")
+            }
+            kind = selection
+        } else if let directory, !LocalModel.preferred.isInstalled(in: directory) {
+            kind = .senseVoice
+        } else {
+            kind = .preferred
+        }
+        return (kind, directory ?? kind.defaultDirectory)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
             source = Source(rawValue: preferences.string(forKey: "source") ?? "") ?? .local
             mode = Configuration.Mode(rawValue: preferences.string(forKey: "mode") ?? "") ?? .toggle
-            if let path = preferences.string(forKey: Self.modelDirectoryKey), path.hasPrefix("/") {
-                modelDirectory = URL(fileURLWithPath: path, isDirectory: true)
-            }
             preferences.register(defaults: [Self.senseVoiceITNKey: true])
+            if LocalModel.preferred == .senseVoiceCoreML, !preferences.bool(forKey: Self.coreMLDefaultsKey) {
+                preferences.set(LocalModel.preferred.rawValue, forKey: Self.localModelKey)
+                preferences.set(true, forKey: Self.senseVoiceITNKey)
+                preferences.set(true, forKey: Self.coreMLDefaultsKey)
+            }
+            if let selection = LocalModel(rawValue: preferences.string(forKey: Self.localModelKey) ?? ""),
+               LocalModel.supported.contains(selection) {
+                localKind = selection
+            }
             let inserter = TextInserter()
             let controller = DictationController(recognize: localRecognition, insert: inserter.insert)
             var recordingMode = mode
@@ -192,7 +288,7 @@ final class App: NSObject, NSApplicationDelegate {
                         return
                     }
                     guard self.settings?.isEditing != true else { return }
-                    if self.source == .local && !SenseVoiceModel.isInstalled(in: self.modelDirectory) {
+                    if self.source == .local && !self.localAvailable {
                         self.openSettings(.local)
                         return
                     }
@@ -244,6 +340,7 @@ final class App: NSObject, NSApplicationDelegate {
                     }
                 } catch { reportError(error.localizedDescription) }
             }
+            if source == .local { prepareLocalModel() }
             refreshMenu()
             controller.stateChanged = { [weak self, weak shortcut] state in
                 self?.log.info("State: \(state.rawValue, privacy: .public)")
@@ -288,7 +385,7 @@ final class App: NSObject, NSApplicationDelegate {
         guard controller?.state == .idle else { return }
         if source == .local {
             applySource(.local)
-            if !SenseVoiceModel.isInstalled(in: modelDirectory) { openSettings(.local) }
+            if !localAvailable { openSettings(.local) }
         } else if source != self.source || !cloudReady {
             guard let profile = try CloudProfile.load(source) else {
                 openSettings(source, selectAfterSave: true)
@@ -300,7 +397,8 @@ final class App: NSObject, NSApplicationDelegate {
 
     private var localRecognition: ([Float]) async throws -> String {
         { [localModel, preferences] samples in
-            try await localModel.recognize(samples, useITN: preferences.bool(forKey: Self.senseVoiceITNKey))
+            await localModel.prepare()
+            return try await localModel.recognize(samples, useITN: preferences.bool(forKey: Self.senseVoiceITNKey))
         }
     }
 
@@ -310,13 +408,19 @@ final class App: NSObject, NSApplicationDelegate {
         self.source = source
         preferences.set(source.rawValue, forKey: "source")
         statusMenu?.setError(nil)
+        if source == .local { prepareLocalModel() }
         log.info("Recognition source: \(source.rawValue, privacy: .public).")
         refreshMenu()
     }
 
+    private func prepareLocalModel() {
+        guard localKind == .senseVoiceCoreML else { return }
+        Task { [localModel] in await localModel.prepare() }
+    }
+
     private func openSettings(_ source: Source, selectAfterSave: Bool = false) {
         if settings == nil {
-            settings = RecognitionSettings(modelDirectory: modelDirectory, mode: mode,
+            settings = RecognitionSettings(model: localKind, preferences: preferences, mode: mode,
                                            useITN: preferences.bool(forKey: Self.senseVoiceITNKey),
                                            recognizeLocal: { [weak self] samples in
                 guard let self else { throw CancellationError() }
@@ -336,15 +440,21 @@ final class App: NSObject, NSApplicationDelegate {
                 self?.preferences.set(mode.rawValue, forKey: "mode")
             }, onITNChange: { [weak self] enabled in
                 self?.preferences.set(enabled, forKey: Self.senseVoiceITNKey)
-            }, onModelDirectoryChange: { [weak self] directory in
+            }, onLocalModelChange: { [weak self] model, directory in
                 guard let self, self.controller?.state == .idle else {
-                    throw AudioInputError("请等当前听写结束后再更改模型目录。")
+                    throw AudioInputError("请等当前听写结束后再更改本地模型。")
                 }
-                self.modelDirectory = directory
-                self.preferences.set(directory == Configuration.modelDirectory ? nil : directory.path,
-                                     forKey: Self.modelDirectoryKey)
-                self.localModel = SenseVoiceRecognizer(directory: directory)
-                if self.source == .local { self.controller?.recognize = self.localRecognition }
+                self.localKind = model
+                self.preferences.set(model.rawValue, forKey: Self.localModelKey)
+                self.preferences.set(directory == model.defaultDirectory ? nil : directory.path, forKey: model.directoryKey)
+                self.localModel = LocalRecognizer(kind: model, directory: directory, fallbackDirectory: self.onnxDirectory)
+                if self.source == .local {
+                    self.controller?.recognize = self.localRecognition
+                    self.prepareLocalModel()
+                }
+                self.refreshMenu()
+            }, onModelInstalled: { [weak self] in
+                self?.prepareLocalModel()
             })
         }
         settings?.open(source, selectAfterSave: selectAfterSave)
@@ -358,7 +468,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func refreshMenu() {
         guard let controller, let shortcut else { return }
-        statusMenu?.update(state: controller.state, source: source, hotKey: shortcut.name)
+        statusMenu?.update(state: controller.state, source: source, localModel: localKind, hotKey: shortcut.name)
     }
 
     @objc private func cancelSession() {

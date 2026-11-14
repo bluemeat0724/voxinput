@@ -1,6 +1,6 @@
 # macOS 快捷键语音输入设计
 
-应用面向 Apple Silicon Mac。在输入框中按全局快捷键说话，结束后自动填入转写文本。菜单栏显示听写状态，可切换本地 SenseVoice Small、千问 Token Plan、千问按量付费和 DeepSeek ASR，也可修改快捷键。
+应用面向 Apple Silicon Mac。在输入框中按全局快捷键说话，结束后自动填入转写文本。菜单栏显示听写状态，可切换本地模型、千问 Token Plan、千问按量付费和 DeepSeek ASR，也可修改快捷键。
 
 ## 听写体验
 
@@ -19,20 +19,20 @@
 
 | 选项 | 请求与数据去向 |
 | --- | --- |
-| 本地 SenseVoice Small，默认 | 缺模型时引导下载，安装后在本机推理。 |
+| 本地模型，默认 | macOS 14 起默认 SenseVoice Small Core ML INT8 并开启 ITN，可选 SenseVoice ONNX 或 Qwen3-ASR 0.6B INT8。 |
 | 千问 Token Plan | 停止录音后，通过套餐语音端点提交音频。 |
 | 千问按量付费 | 停止录音后，通过配置的按量端点提交音频。 |
 | DeepSeek ASR | 停止录音后，将 16 kHz 单声道 PCM WAV 提交到官方接口的 `file` 表单字段。 |
 
-本地模型使用 sherpa-onnx 的 SenseVoice Small INT8 ONNX 发行包，通过 Swift 调用 C API，在 Apple Silicon CPU 上推理。下载经用户点击触发，校验固定发行包的 SHA-256 后，将 `model.int8.onnx` 和 `tokens.txt` 解压到所选目录下的临时目录，再移动缺少的模型文件。已有可用模型和目录内的其他文件均保留。 [sherpa-onnx SenseVoice 文档](https://k2-fsa.github.io/sherpa/onnx/sense-voice/) · [SenseVoice C API](https://k2-fsa.github.io/sherpa/onnx/sense-voice/c-api.html)
+Core ML 在 CPU 上做音频预处理，通过 `cpuAndNeuralEngine` 执行 SenseVoice INT8 编码。前处理每次最多接收 30 秒音频，较长录音在每个切分点前两秒内选低能量位置，连续转写并拼接。应用启动处于本地模式、切到本地或安装后在后台预热 Core ML。预热期间、模型缺失或运行失败时使用已安装的 SenseVoice ONNX INT8。macOS 13 默认使用 ONNX。ONNX 模型通过 sherpa-onnx 在 CPU 上运行。下载经用户点击触发，校验固定模型文件或发行包的 SHA-256，在临时目录准备完整文件，再安装缺少的文件。 [SenseVoice Core ML](https://huggingface.co/FluidInference/sensevoice-small-coreml) · [sherpa-onnx SenseVoice](https://k2-fsa.github.io/sherpa/onnx/sense-voice/)
 
 云端识别使用独立的 DashScope HTTP 请求。将录音转成 16 kHz、单声道、16 位 PCM WAV，以 Base64 Data URI 写入 `input_audio.data`，设置音频格式，读取最终的 `output.text`。本地与云端共用「结束后出字」的交互。 [千问非实时语音识别 HTTP API](https://platform.qianwenai.com/docs/api-reference/speech-recognition/qwen-audio-asr/http-api)
 
 ## 配置与迁移
 
-桌面应用从系统偏好读取当前来源、触发模式、快捷键和自定义模型目录。模型目录默认为 `~/Library/Application Support/audio_input/models/sensevoice-small/`，空闲时可切换，下一次本地听写使用新目录。各云端来源的 API Key 和 Base URL 保存在各自的 JSON 文件中。千问第一次读取时尝试静默导入旧钥匙串记录。DeepSeek 固定使用官方地址。CLI 可读取显式传入的进程环境变量。
+桌面应用从系统偏好读取当前来源、触发模式、快捷键和本地模型选择。三个模型在 `~/Library/Application Support/audio_input/models/` 下分别使用 `sensevoice-small-coreml-int8`、`sensevoice-small` 和 `qwen3-asr-0.6b-int8`，也各自保留自定义目录。首次升级到支持 Core ML 的版本会选用 Core ML 并启用 ITN，之后保留用户选择。空闲时可切换，下一次本地听写使用新选择。各云端来源的 API Key 和 Base URL 保存在各自的 JSON 文件中。千问第一次读取时尝试静默导入旧钥匙串记录。DeepSeek 固定使用官方地址。CLI 可读取显式传入的进程环境变量。
 
-两套千问配置共用 `qwen-audio-3.0-asr-flash`。Base URL 使用 HTTPS，兼容路径 `/compatible-mode/v1` 转换为 `/api/v1`，保留所填主机。各来源的测试转写使用随应用附带的公开短句，显示调用识别器到收到结果的耗时。本地测试复用所选目录和 ITN 设置，首次测试耗时包含模型加载。配置和识别错误显示在设置或菜单中，失败时保留当前来源。
+两套千问配置共用 `qwen-audio-3.0-asr-flash`。Base URL 使用 HTTPS，兼容路径 `/compatible-mode/v1` 转换为 `/api/v1`，保留所填主机。各来源的测试转写使用随应用附带的公开短句，显示调用识别器到收到结果的耗时。本地测试复用所选模型、目录和 SenseVoice 的 ITN 设置，首次测试耗时包含模型加载。配置和识别错误显示在设置或菜单中，失败时保留当前来源。
 
 ## 代码架构
 
@@ -47,11 +47,12 @@
 | `DictationController.swift` | 管理一次听写的生命周期、超时、取消和最近结果。入口调用 `start()`、`stop()` 和 `cancel()` 驱动状态。 |
 | `HotKey.swift` | 注册组合键、监听单键 Command，把按键和手势打断交给听写入口。 |
 | `AudioRecorder.swift` | 管理麦克风和音频转换，停止后交出一段样本。 |
-| `SenseVoiceRecognizer.swift` | 解析模型路径，在后台串行复用识别器，每段创建并释放自己的识别流。 |
+| `LocalRecognizer.swift` | 解析模型路径，在后台串行复用识别器，每段创建并释放自己的识别流。 |
 | `TextInserter.swift` | 检查当前焦点，执行粘贴并恢复剪贴板。 |
 | `Configuration.swift` | 保存识别选项及默认值，读写本地千问配置。 |
 | `RecognitionSettings.swift` | 管理来源配置、模型目录选择、下载进度和测试转写。 |
-| `SenseVoiceModel.swift` | 检查、下载、校验和安装本地模型。 |
+| `SenseVoiceCoreML.swift` | 复用 Core ML 模型，分段识别较长录音。 |
+| `LocalModel.swift` | 检查、下载、校验和安装本地模型。 |
 | `QwenRecognizer.swift`、`DeepSeekRecognizer.swift` | 负责各云端来源的认证、请求和转写解析，共用 WAV 编码。 |
 
 Swift 文件都放在 `Sources/AudioInput/` 下。录音器和写入器直接使用具体类型。识别只需要一个入口 `([Float]) async throws -> String`，由 `App.swift` 根据配置传入本地或云端方法。控制器始终拿同样的样本、接同样的文本，也可以传入一个固定结果验证流程。

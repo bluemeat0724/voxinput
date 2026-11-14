@@ -11,7 +11,7 @@ struct Configuration {
 
         var title: String {
             switch self {
-            case .local: "本地 · SenseVoice Small"
+            case .local: "本地模型"
             case .plan: "千问 · Token Plan"
             case .payAsYouGo: "千问 · 按量付费"
             case .deepSeek: "DeepSeek ASR"
@@ -29,7 +29,6 @@ struct Configuration {
 
     static let dataDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/audio_input", isDirectory: true)
-    static let modelDirectory = dataDirectory.appendingPathComponent("models/sensevoice-small", isDirectory: true)
     static let defaultHotKey = "ctrl+opt+space"
 }
 

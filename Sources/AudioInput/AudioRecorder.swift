@@ -125,6 +125,16 @@ final class AudioRecorder {
               samples.dropFirst(1600).contains(where: { $0 < -0.2 }) else {
             throw AudioInputError("A microphone format change lost captured audio.")
         }
+
+        let full = Capture()
+        let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1)!
+        let second = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleRate))!
+        second.frameLength = AVAudioFrameCount(sampleRate)
+        second.floatChannelData![0].update(repeating: 0.25, count: sampleRate)
+        for _ in 0...maxSeconds { full.append(second) }
+        guard full.finish().count == maxSeconds * sampleRate else {
+            throw AudioInputError("Recording capture did not stop at 120 seconds.")
+        }
     }
 
     private final class Capture: @unchecked Sendable {
