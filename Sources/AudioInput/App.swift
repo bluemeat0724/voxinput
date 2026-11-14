@@ -90,6 +90,7 @@ final class App: NSObject, NSApplicationDelegate {
             let pasteError = "Simulated paste failure."
             var inserted: [String] = []
             var reportedError: String?
+            var transcripts: [String] = []
             let controller = DictationController(recognize: { samples in
                 if samples == [2] { return expected }
                 return await withCheckedContinuation { pending.yield($0) }
@@ -98,6 +99,7 @@ final class App: NSObject, NSApplicationDelegate {
                 if text == failedPaste { throw AudioInputError(pasteError) }
             })
             controller.reportError = { reportedError = $0 }
+            controller.transcriptChanged = { transcripts.append($0) }
             guard let cancelled = controller.transcribe([1]) else {
                 throw AudioInputError("Self-check could not start recognition.")
             }
@@ -135,6 +137,9 @@ final class App: NSObject, NSApplicationDelegate {
                 throw AudioInputError("Silent dictation was incorrectly reported as a failure.")
             }
             print("Silent dictation check passed.")
+            guard transcripts == [expected, failedPaste] else {
+                throw AudioInputError("Dictation did not retain only non-empty transcripts.")
+            }
             try await TextInserter.selfCheck()
             print("Editable input and clipboard fallback check passed.")
             try AudioRecorder.selfCheck()
@@ -339,6 +344,9 @@ final class App: NSObject, NSApplicationDelegate {
                 self.refreshMenu()
             })
             self.statusMenu = statusMenu
+            controller.transcriptChanged = { [weak statusMenu] text in
+                statusMenu?.setLastTranscript(text)
+            }
             do { try shortcut.setShortcut(preferences.string(forKey: "hotKey") ?? Configuration.defaultHotKey) }
             catch { reportError(error.localizedDescription) }
             if source != .local {

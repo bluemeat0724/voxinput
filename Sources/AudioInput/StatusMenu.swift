@@ -11,6 +11,8 @@ final class StatusMenu: NSObject {
 
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let status = NSMenuItem()
+    private let lastTranscript = NSMenuItem()
+    private let lastTranscriptLabel = NSTextField(labelWithString: "")
     private let sources = Configuration.Source.allCases.map { source in
         let title = source == .plan || source == .payAsYouGo
             ? "\(source.title) · \(QwenRecognizer.defaultModel)" : source.title
@@ -24,6 +26,7 @@ final class StatusMenu: NSObject {
     private let changeShortcut: (String) throws -> Void
     private var hotKey = ""
     private var errorMessage: String?
+    private var transcript = ""
     private var shortcutEditor: ShortcutEditor?
     var editingShortcut: Bool { shortcutEditor?.window?.isKeyWindow == true }
 
@@ -39,6 +42,8 @@ final class StatusMenu: NSObject {
         status.isEnabled = false
         status.title = "空闲"
         menu.addItem(status)
+        configureLastTranscript()
+        menu.addItem(lastTranscript)
         menu.addItem(.separator())
         status.target = self
         for (source, row) in zip(Configuration.Source.allCases, sources) {
@@ -79,14 +84,39 @@ final class StatusMenu: NSObject {
         shortcut.title = hotKey.isEmpty ? "设置快捷键…" : "修改快捷键…   \(HotKey.displayName(hotKey))"
         shortcut.setAccessibilityLabel("修改快捷键，当前：\(HotKey.displayName(hotKey, spoken: true))")
         for row in sources + [settings, shortcut] { row.isEnabled = state == .idle }
+        lastTranscript.isHidden = transcript.isEmpty || state != .idle
     }
 
     func setError(_ message: String?) { errorMessage = message }
+
+    func setLastTranscript(_ text: String) {
+        transcript = text
+        lastTranscriptLabel.stringValue = "上次：\(text)"
+        lastTranscriptLabel.toolTip = text
+        lastTranscriptLabel.setAccessibilityValue(text)
+    }
 
     func previewActiveShortcut() { shortcutEditor?.showCurrentShortcut() }
 
     @objc private func showDictationError() {
         if let errorMessage { showError("听写失败", AudioInputError(errorMessage)) }
+    }
+
+    @objc private func copyLastTranscript() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.setString(transcript, forType: .string) else {
+            showError("复制失败", AudioInputError("无法写入剪贴板。"))
+            return
+        }
+    }
+
+    @objc private func clearLastTranscript() {
+        transcript = ""
+        lastTranscript.isHidden = true
+        lastTranscriptLabel.stringValue = ""
+        lastTranscriptLabel.toolTip = nil
+        lastTranscriptLabel.setAccessibilityValue(nil)
     }
 
     @objc private func useSource(_ item: NSMenuItem) {
@@ -115,4 +145,32 @@ final class StatusMenu: NSObject {
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
+
+    private func configureLastTranscript() {
+        let copy = NSButton(title: "复制", target: self, action: #selector(copyLastTranscript))
+        let clear = NSButton(title: "清空", target: self, action: #selector(clearLastTranscript))
+        for button in [copy, clear] {
+            button.controlSize = .small
+            button.bezelStyle = .recessed
+        }
+        lastTranscriptLabel.lineBreakMode = .byTruncatingTail
+        lastTranscriptLabel.cell?.truncatesLastVisibleLine = true
+        lastTranscriptLabel.cell?.wraps = false
+        lastTranscriptLabel.setAccessibilityLabel("上一次识别文本")
+
+        let row = NSStackView(views: [lastTranscriptLabel, NSView(), copy, clear])
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
+        content.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            row.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            content.heightAnchor.constraint(equalToConstant: 28),
+            lastTranscriptLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+        ])
+        lastTranscript.view = content
+        lastTranscript.isHidden = true
+    }
 }

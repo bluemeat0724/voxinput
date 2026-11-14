@@ -14,6 +14,7 @@ final class DictationController {
     }
     var stateChanged: ((State) -> Void)?
     var reportError: ((String) -> Void)?
+    var transcriptChanged: ((String) -> Void)?
 
     init(recognize: @escaping ([Float]) async throws -> String,
          insert: @escaping (String) async throws -> Void) {
@@ -84,6 +85,7 @@ final class DictationController {
                 let text = try await recognize(samples)
                 try Task.checkCancellation()
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                transcriptChanged?(text)
                 state = .writing
                 try await insert(text)
             } catch {
