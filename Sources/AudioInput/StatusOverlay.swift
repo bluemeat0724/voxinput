@@ -74,7 +74,7 @@ enum StatusOverlayLayout {
     static func showsIndeterminateProgress(_ kind: FeedbackKind, reduceMotion: Bool) -> Bool {
         guard !reduceMotion else { return false }
         switch kind {
-        case .preparingModel, .recognizing, .refining, .writing: return true
+        case .preparingModel, .recognizing, .refining, .correcting, .writing: return true
         default: return false
         }
     }

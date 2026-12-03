@@ -21,7 +21,7 @@ actor LocalRecognizer {
         init(kind: LocalModel, directory: URL, useITN: Bool) throws {
             self.useITN = useITN
             guard kind.isInstalled(in: directory) else {
-                throw AudioInputError("本地模型尚未安装。请在服务设置中下载\(kind.title)。")
+                throw AudioInputError("本地模型尚未安装。请在「语音识别」中下载\(kind.title)。")
             }
             var config = SherpaOnnxOfflineRecognizerConfig()
             config.feat_config.sample_rate = Int32(AudioRecorder.sampleRate)
@@ -141,7 +141,7 @@ actor LocalRecognizer {
                 }
             }
             guard fallbackInstalled else {
-                throw AudioInputError("请在服务设置中下载 SenseVoice Core ML 或 SenseVoice ONNX。")
+                throw AudioInputError("请在「语音识别」中下载 SenseVoice Core ML 或 SenseVoice ONNX。")
             }
             if lastModel != .senseVoice {
                 log.info("Using SenseVoice ONNX fallback.")

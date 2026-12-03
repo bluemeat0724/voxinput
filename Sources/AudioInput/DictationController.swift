@@ -9,6 +9,8 @@ final class DictationController {
     private let insert: (String) async throws -> InsertionOutcome
     private var timeout: Task<Void, Never>?
     private var work: Task<Void, Never>?
+    private var applyingRefineResult = false
+    var isWriting: Bool { state == .writing || applyingRefineResult }
     private(set) var state = State.idle {
         didSet { stateChanged?(state) }
     }
@@ -68,6 +70,8 @@ final class DictationController {
             _ = recorder.stop()
         case .recognizing, .refining:
             work?.cancel()
+            // Finish selection and clipboard cleanup before another take can start.
+            if applyingRefineResult { return }
             work = nil
         }
         state = .idle
@@ -108,31 +112,28 @@ final class DictationController {
     }
 
     func refine(
-        _ samples: [Float],
-        recognize: @escaping ([Float]) async throws -> String,
-        apply: @escaping (String) async -> Void
+        run: @escaping @MainActor () async throws -> SupplementRecognition.Result,
+        apply: @escaping @MainActor (SupplementRecognition.Result) async -> Void
     ) -> Task<Void, Never>? {
         guard state == .idle else { return nil }
         state = .refining
         let task = Task {
+            var applying = false
             defer {
-                if !Task.isCancelled {
+                if !Task.isCancelled || applying {
+                    applyingRefineResult = false
                     work = nil
                     state = .idle
                 }
             }
             do {
-                let text = try await recognize(samples)
                 try Task.checkCancellation()
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    reportError?("未识别到语音。原文已保留。")
-                    return
-                }
-                await apply(trimmed)
+                let result = try await run()
+                try Task.checkCancellation()
+                applying = true
+                applyingRefineResult = true
+                await apply(result)
             } catch is CancellationError {
-            } catch let error as AudioInputError where error.noSpeech {
-                if !Task.isCancelled { reportError?("未识别到语音。原文已保留。") }
             } catch {
                 if !Task.isCancelled { reportError?(error.localizedDescription) }
             }

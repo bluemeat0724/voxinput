@@ -18,6 +18,7 @@ enum FeedbackKind: Equatable {
     case preparingModel(modelTitle: String)
     case recognizing(sourceTitle: String, uploading: Bool)
     case refining(serviceTitle: String)
+    case correcting(modelTitle: String)
     case writing(FeedbackWriting)
     case pasted
     case copiedToClipboard
@@ -27,12 +28,12 @@ enum FeedbackKind: Equatable {
     case supplementUnchanged
     case supplementReplaced
     case supplementSubmitted
-    case supplementSkipped
+    case supplementSkipped(ReplacementFailure)
     case notice(title: String, detail: String?, blocking: Bool)
 
     var isInProgress: Bool {
         switch self {
-        case .recording, .preparingModel, .recognizing, .refining, .writing: true
+        case .recording, .preparingModel, .recognizing, .refining, .correcting, .writing: true
         default: false
         }
     }
@@ -103,7 +104,8 @@ enum FeedbackState {
                 "正在识别"
             }
         case .refining(let serviceTitle):
-            serviceTitle.isEmpty ? "正在补充识别" : "正在补充识别 · \(serviceTitle)"
+            serviceTitle.isEmpty ? "正在云端重识别" : "正在云端重识别 · \(serviceTitle)"
+        case .correcting(let modelTitle): "正在纠错 · \(modelTitle)"
         case .writing(let writing): writing.title
         case .pasted: "已输入"
         case .copiedToClipboard: "已复制到剪贴板"
@@ -111,7 +113,7 @@ enum FeedbackState {
         case .insertionUnverified: "已提交输入"
         case .cancelled: "已取消"
         case .supplementUnchanged: "识别结果一致"
-        case .supplementReplaced: "已用补充结果替换"
+        case .supplementReplaced: "已替换"
         case .supplementSubmitted: "已提交替换"
         case .supplementSkipped: "未替换"
         case .notice(let title, _, _): title
@@ -122,6 +124,8 @@ enum FeedbackState {
         switch kind {
         case .recognizing(_, true), .refining:
             "正在上传"
+        case .supplementSkipped(let reason):
+            reason.message
         default:
             nil
         }
@@ -129,9 +133,9 @@ enum FeedbackState {
 
     static func dismissPolicy(for kind: FeedbackKind) -> FeedbackDismiss {
         switch kind {
-        case .hidden, .recording, .preparingModel, .recognizing, .refining, .writing:
+        case .hidden, .recording, .preparingModel, .recognizing, .refining, .correcting, .writing:
             .none
-        case .notice(_, _, true):
+        case .notice(_, _, true), .supplementSkipped:
             .auto(softNoticeDuration)
         case .notice, .cancelled:
             .auto(cancelledDuration)
@@ -173,6 +177,7 @@ enum FeedbackState {
         case .preparingModel: "hourglass"
         case .recognizing(_, let uploading): uploading ? "arrow.up.icloud" : "text.alignleft"
         case .refining: "arrow.triangle.2.circlepath"
+        case .correcting: "text.magnifyingglass"
         case .writing(.submittingPaste): "text.cursor"
         case .writing(.confirmingReplace): "pencil"
         case .pasted, .supplementReplaced, .supplementUnchanged: "checkmark.circle"
@@ -185,8 +190,7 @@ enum FeedbackState {
     }
 
     static func refiningKind(serviceTitle: String?) -> FeedbackKind {
-        let name = serviceTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "补充服务"
-        return .refining(serviceTitle: name)
+        .refining(serviceTitle: serviceTitle ?? "")
     }
 
     static func selfCheck() throws {
@@ -234,9 +238,13 @@ enum FeedbackState {
         try expect(symbolName(for: .refining(serviceTitle: "DeepSeek ASR")), "arrow.triangle.2.circlepath",
                    "Supplement recognition should keep a distinct in-progress symbol.")
         try expect(title(for: refiningKind(serviceTitle: "DeepSeek ASR")),
-                   "正在补充识别 · DeepSeek ASR", "Supplement progress should include the service name.")
+                   "正在云端重识别 · DeepSeek ASR", "Supplement progress should include the service name.")
         try expect(detail(for: refiningKind(serviceTitle: nil)), "正在上传",
                    "Supplement recognition should briefly mark that audio is being uploaded.")
+        try expect(title(for: .correcting(modelTitle: "model-a")), "正在纠错 · model-a",
+                   "Correction progress should name the chosen model.")
+        try expect(dismissPolicy(for: .correcting(modelTitle: "model-a")), .none,
+                   "Correction progress should stay visible until the stage ends.")
         try expect(title(for: .pasted), "已输入", "Confirmed paste copy was wrong.")
         try expect(title(for: .copiedToClipboard), "已复制到剪贴板",
                    "Clipboard-only insertion must not be described as pasted or tell the user to paste.")
@@ -246,16 +254,19 @@ enum FeedbackState {
                    "Submitted paste must not use the confirmed-paste wording.")
         try expect(title(for: .supplementUnchanged), "识别结果一致",
                    "Identical results should be a short fact, not an instruction.")
-        try expect(title(for: .supplementReplaced), "已用补充结果替换",
+        try expect(title(for: .supplementReplaced), "已替换",
                    "A verified replacement should use the confirmed short wording.")
         try expect(title(for: .supplementSubmitted), "已提交替换",
                    "An issued but unconfirmed replacement must not be called confirmed or a failure warning.")
-        try expect(title(for: .supplementSkipped), "未替换",
+        let skipped: FeedbackKind = .supplementSkipped(.selectionUnconfirmed)
+        try expect(title(for: skipped), "未替换",
                    "A replacement that was not issued should not be called confirmed.")
+        try expect(detail(for: skipped), "原文选区未确认",
+                   "A skipped replacement should show the reason in the overlay.")
 
         let kinds: [FeedbackKind] = [
             .pasted, .copiedToClipboard, .pasteSubmitted, .insertionUnverified, .cancelled,
-            .supplementUnchanged, .supplementReplaced, .supplementSubmitted, .supplementSkipped,
+            .supplementUnchanged, .supplementReplaced, .supplementSubmitted, skipped,
             .notice(title: "识别失败", detail: "请检查原文", blocking: false),
         ]
         for kind in kinds {
@@ -273,8 +284,8 @@ enum FeedbackState {
         try expect(dismissPolicy(for: .cancelled), .auto(cancelledDuration), "Cancellation should auto-dismiss.")
         try expect(dismissPolicy(for: .supplementSubmitted), .auto(shortSuccessDuration),
                    "Unconfirmed issued writes should auto-dismiss, not persist as a warning.")
-        try expect(dismissPolicy(for: .supplementSkipped), .auto(shortSuccessDuration),
-                   "A skipped replacement should auto-dismiss, not persist as a warning.")
+        try expect(dismissPolicy(for: skipped), .auto(softNoticeDuration),
+                   "A skipped replacement should allow time to read the reason and auto-dismiss.")
         try expect(dismissPolicy(for: .notice(title: "需要麦克风权限", detail: nil, blocking: true)), .auto(softNoticeDuration),
                    "Error notices should auto-dismiss after a slightly longer interval, not persist.")
         try expect(dismissPolicy(for: .notice(title: "已取消", detail: nil, blocking: false)), .auto(cancelledDuration),
@@ -298,7 +309,9 @@ enum FeedbackState {
                              replacing: .recording, nextGeneration: 5, currentGeneration: 5), true,
                    "A blocking notice may cover in-progress feedback.")
 
-        let snapshot = FeedbackSnapshot(generation: 1, kind: .supplementSkipped, recordingStartedAt: nil, copyText: "新结果")
+        let snapshot = FeedbackSnapshot(generation: 1, kind: skipped, recordingStartedAt: nil, copyText: "新结果")
+        try expect(snapshot.accessibilityLabel, "未替换。原文选区未确认",
+                   "The replacement reason should be accessible with the status title.")
         try expect(snapshot.allowsCopy, false, "The overlay must not offer a copy action; last results stay in the menu.")
     }
 }

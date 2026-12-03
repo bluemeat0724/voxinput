@@ -6,8 +6,13 @@ enum SupplementRecognition {
         case unchanged
         case replaced
         case submitted
-        case degraded
+        case degraded(ReplacementFailure)
         case discarded
+    }
+
+    struct Result {
+        let text: String?
+        let failures: [String]
     }
 
     /// Leading and trailing whitespace and newlines are removed the same way as
@@ -26,18 +31,55 @@ enum SupplementRecognition {
 
     static func loadRecognizer(_ source: Configuration.Source?) throws -> ([Float]) async throws -> String {
         guard let source, source != .local else {
-            throw AudioInputError("请先在服务设置中选择补充服务。")
+            throw AudioInputError("请先在「双击增强」中选择重识别服务。")
         }
         do {
             guard let profile = try CloudProfile.load(source) else {
-                throw AudioInputError("补充服务\(source.title)的配置缺失。请在服务设置中重新保存。")
+                throw AudioInputError("\(source.title)尚未配置。请在「语音识别」中保存配置。")
             }
             return try profile.recognizer(for: source)
         } catch let error as AudioInputError {
             throw error
         } catch {
-            throw AudioInputError("补充服务\(source.title)的配置无效。请在服务设置中重新保存。")
+            throw AudioInputError("\(source.title)的配置无效。请在「语音识别」中重新保存。")
         }
+    }
+
+    @MainActor
+    static func enhance(
+        _ original: String,
+        rerecognize: (@MainActor () async throws -> String)?,
+        correct: (@MainActor (String) async throws -> String)?
+    ) async throws -> Result {
+        var candidate: String?
+        var failures: [String] = []
+        if let rerecognize {
+            try Task.checkCancellation()
+            do {
+                let text = preparedTranscript(try await rerecognize())
+                guard !text.isEmpty else { throw AudioInputError("未返回文字。", noSpeech: true) }
+                candidate = text
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let description = (error as? AudioInputError)?.noSpeech == true ? "未返回文字。" : error.localizedDescription
+                failures.append("云端重识别：\(description)")
+            }
+        }
+        if let correct {
+            try Task.checkCancellation()
+            do {
+                let text = preparedTranscript(try await correct(candidate ?? original))
+                guard !text.isEmpty else { throw AudioInputError("未返回纠错文字。") }
+                candidate = text
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failures.append("大模型纠错：\(error.localizedDescription)")
+            }
+        }
+        try Task.checkCancellation()
+        return Result(text: candidate, failures: failures)
     }
 
     @MainActor
@@ -45,25 +87,69 @@ enum SupplementRecognition {
         _ text: String, lease: RefineTakeStore.Lease, take: RefineTakeStore.Take,
         store: RefineTakeStore, replace: @MainActor (InsertionCredential, String) async -> ReplacementOutcome
     ) async -> Outcome {
-        defer { store.release(lease) }
-        guard store.isValid(lease) else { return .discarded }
+        guard !Task.isCancelled, store.isValid(lease) else { return .discarded }
         let trimmed = preparedTranscript(text)
         guard !trimmed.isEmpty else { return .discarded }
         if isIdentical(trimmed, toLocal: take.transcript) { return .unchanged }
-        if let credential = take.credential {
-            let result = await replace(credential, trimmed)
-            if result.didReplace { return .replaced }
-            if case .submitted = result { return .submitted }
-            return .degraded
+        guard case .confirmed(let credential) = take.insertion else {
+            switch take.insertion {
+            case .copiedToClipboard: return .degraded(.originalClipboardOnly)
+            case .submitted(.unreadableTarget): return .degraded(.unreadableTarget)
+            default: return .degraded(.originalUnconfirmed)
+            }
         }
-        return .degraded
+        let result = await replace(credential, trimmed)
+        guard store.isValid(lease) else { return .discarded }
+        switch result {
+        case .replaced, .replacedCursorUncollapsed, .replacedByPaste, .replacedByPasteCursorUncollapsed:
+            return .replaced
+        case .submitted:
+            return .submitted
+        case .failed(let reason):
+            return Task.isCancelled ? .discarded : .degraded(reason)
+        }
     }
 
     @MainActor
     static func selfCheck() async throws {
         try await checkApply()
         try await checkFlow()
+        try await checkEnhancement()
+        try await checkRetryAndApplyCleanup()
         try checkMissingConfiguration()
+    }
+
+    @MainActor
+    private static func checkEnhancement() async throws {
+        let cases: [(Bool?, Bool?, String?, String?, Int)] = [
+            (nil, nil, nil, nil, 0),
+            (true, nil, nil, "云端", 0),
+            (false, nil, nil, nil, 1),
+            (nil, true, "原文", "纠错", 0),
+            (nil, false, "原文", nil, 1),
+            (true, true, "云端", "纠错", 0),
+            (false, true, "原文", "纠错", 1),
+            (true, false, "云端", "云端", 1),
+            (false, false, "原文", nil, 2),
+        ]
+        for (asr, correction, input, candidate, failures) in cases {
+            var received: [String] = []
+            let recognize: (@MainActor () async throws -> String)?
+            if let asr { recognize = { asr ? " 云端 " : " " } }
+            else { recognize = nil }
+            let correct: (@MainActor (String) async throws -> String)?
+            if let correction {
+                correct = { text in
+                    received.append(text)
+                    guard correction else { throw AudioInputError("模拟纠错超时。") }
+                    return "纠错"
+                }
+            } else { correct = nil }
+            let result = try await enhance("原文", rerecognize: recognize, correct: correct)
+            guard received == (input.map { [$0] } ?? []), result.text == candidate, result.failures.count == failures else {
+                throw AudioInputError("The enhancement pipeline selected the wrong transcript or reported the wrong failure.")
+            }
+        }
     }
 
     private static func checkMissingConfiguration() throws {
@@ -71,7 +157,7 @@ enum SupplementRecognition {
             _ = try loadRecognizer(nil)
             throw AudioInputError("A missing supplement should not load a recognizer.")
         } catch let error as AudioInputError {
-            guard error.message.contains("选择补充服务") else {
+            guard error.message.contains("选择重识别服务") else {
                 throw AudioInputError("Missing supplement produced an unexpected error.")
             }
         }
@@ -79,7 +165,7 @@ enum SupplementRecognition {
             _ = try loadRecognizer(.local)
             throw AudioInputError("A local source should not be used as a supplement recognizer.")
         } catch let error as AudioInputError {
-            guard error.message.contains("选择补充服务") else {
+            guard error.message.contains("选择重识别服务") else {
                 throw AudioInputError("A local supplement produced an unexpected error.")
             }
         }
@@ -90,7 +176,7 @@ enum SupplementRecognition {
         let store = RefineTakeStore()
         let start = 2_000.0
         // No live AX element is required to exercise write-back policy.
-        store.record(samples: [0.2], transcript: "原文🎉", credential: nil, now: start)
+        store.record(samples: [0.2], transcript: "原文🎉", insertion: .copiedToClipboard, now: start)
         guard let lease = store.begin(now: start) else {
             throw AudioInputError("Could not start the supplement apply check.")
         }
@@ -99,14 +185,14 @@ enum SupplementRecognition {
             replaced = true
             return .replaced
         }
-        guard degrade == .degraded, !replaced, !store.isValid(lease.1) else {
-            throw AudioInputError("A take without a confirmed insertion should degrade and not replace.")
+        guard degrade == .degraded(.originalClipboardOnly), !replaced, store.isValid(lease.1) else {
+            throw AudioInputError("A clipboard-only take should explain why it cannot be replaced.")
         }
 
         let focus = AXUIElementCreateApplication(1)
         let confirmed = InsertionCredential(pid: 1, focus: focus, field: focus, transcript: "原文🎉",
                                             utf16Range: NSRange(location: 0, length: 3))
-        store.record(samples: [0.2], transcript: "原文🎉", credential: confirmed, now: start)
+        store.record(samples: [0.2], transcript: "原文🎉", insertion: .confirmed(confirmed), now: start)
         guard let replacedLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the confirmed-replace check.")
         }
@@ -119,7 +205,7 @@ enum SupplementRecognition {
             throw AudioInputError("A confirmed insertion should be replaced after a successful supplement result.")
         }
 
-        store.record(samples: [0.2], transcript: "原文🎉", credential: nil, now: start)
+        store.record(samples: [0.2], transcript: "原文🎉", insertion: .copiedToClipboard, now: start)
         guard let discardedLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the discarded-result check.")
         }
@@ -133,7 +219,7 @@ enum SupplementRecognition {
             throw AudioInputError("A result after the take was cleared must be discarded.")
         }
 
-        store.record(samples: [0.2], transcript: "原文🎉", credential: nil, now: start)
+        store.record(samples: [0.2], transcript: "原文🎉", insertion: .copiedToClipboard, now: start)
         guard let emptyLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the empty-result check.")
         }
@@ -173,7 +259,7 @@ enum SupplementRecognition {
         let focus = AXUIElementCreateApplication(1)
         let confirmed = InsertionCredential(pid: 1, focus: focus, field: focus, transcript: "原文🎉",
                                             utf16Range: NSRange(location: 0, length: 3))
-        store.record(samples: [0.3], transcript: "  原文🎉\n", credential: confirmed, now: start)
+        store.record(samples: [0.3], transcript: "  原文🎉\n", insertion: .confirmed(confirmed), now: start)
         guard let lease = store.begin(now: start) else {
             throw AudioInputError("Could not start the identical-result check.")
         }
@@ -186,7 +272,7 @@ enum SupplementRecognition {
             throw AudioInputError("An identical supplement result must not start a replacement.")
         }
 
-        store.record(samples: [0.3], transcript: "原文🎉", credential: nil, now: start)
+        store.record(samples: [0.3], transcript: "原文🎉", insertion: .copiedToClipboard, now: start)
         guard let noCredential = store.begin(now: start) else {
             throw AudioInputError("Could not start the identical result check without a credential.")
         }
@@ -198,7 +284,7 @@ enum SupplementRecognition {
             throw AudioInputError("An identical result without a credential must still skip replacement.")
         }
 
-        store.record(samples: [0.3], transcript: "原文🎉", credential: confirmed, now: start)
+        store.record(samples: [0.3], transcript: "原文🎉", insertion: .confirmed(confirmed), now: start)
         guard let stale = store.begin(now: start) else {
             throw AudioInputError("Could not start the stale identical-result check.")
         }
@@ -219,7 +305,7 @@ enum SupplementRecognition {
         let focus = AXUIElementCreateApplication(1)
         let confirmed = InsertionCredential(pid: 1, focus: focus, field: focus, transcript: "你好。",
                                             utf16Range: NSRange(location: 0, length: 3))
-        store.record(samples: [0.3], transcript: "你好。", credential: confirmed, now: start)
+        store.record(samples: [0.3], transcript: "你好。", insertion: .confirmed(confirmed), now: start)
         guard let replacedLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the different-result replace check.")
         }
@@ -232,19 +318,19 @@ enum SupplementRecognition {
             throw AudioInputError("A punctuation difference should be replaced when the write is confirmed.")
         }
 
-        store.record(samples: [0.3], transcript: "你好。", credential: confirmed, now: start)
+        store.record(samples: [0.3], transcript: "你好。", insertion: .confirmed(confirmed), now: start)
         guard let failedLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the different-result degrade check.")
         }
-        let unverified = await apply("你好", lease: failedLease.1, take: failedLease.0, store: store) { _, _ in
+        let blocked = await apply("你好", lease: failedLease.1, take: failedLease.0, store: store) { _, _ in
             replacements += 1
-            return .failed(.unverified)
+            return .failed(.selectionUnconfirmed)
         }
-        guard unverified == .degraded, replacements == 2 else {
-            throw AudioInputError("An unverified different result should degrade, not be reported as unchanged.")
+        guard blocked == .degraded(.selectionUnconfirmed), replacements == 2 else {
+            throw AudioInputError("A blocked replacement must retain the reason from the inserter.")
         }
 
-        store.record(samples: [0.3], transcript: "你好。", credential: confirmed, now: start)
+        store.record(samples: [0.3], transcript: "你好。", insertion: .confirmed(confirmed), now: start)
         guard let submittedLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the submitted-replace check.")
         }
@@ -256,7 +342,7 @@ enum SupplementRecognition {
             throw AudioInputError("A write that was issued but not confirmed must be submitted, not marked replaced or unchanged.")
         }
 
-        store.record(samples: [0.3], transcript: "你好。", credential: nil, now: start)
+        store.record(samples: [0.3], transcript: "你好。", insertion: .submitted(.confirmationTimeout), now: start)
         guard let copyLease = store.begin(now: start) else {
             throw AudioInputError("Could not start the unconfirmed different-result check.")
         }
@@ -264,8 +350,8 @@ enum SupplementRecognition {
             replacements += 1
             return .replaced
         }
-        guard degraded == .degraded, replacements == 3 else {
-            throw AudioInputError("A different result without a confirmed insertion should degrade without replacing.")
+        guard degraded == .degraded(.originalUnconfirmed), replacements == 3 else {
+            throw AudioInputError("An unconfirmed original write must explain why replacement was skipped.")
         }
     }
 
@@ -296,22 +382,22 @@ enum SupplementRecognition {
         let store = RefineTakeStore()
         let start = 3_000.0
         let probe = Probe()
-        store.record(samples: [0.4, 0.5], transcript: "本地原文", credential: nil, now: start)
-        guard let lease = store.begin(now: start) else {
+        store.record(samples: [0.4, 0.5], transcript: "本地原文", insertion: .copiedToClipboard, now: start)
+        guard let lease = store.begin(now: start), let samples = lease.0.samples else {
             throw AudioInputError("Could not start the supplement recognition flow.")
         }
-        let text = try await probe.recognize(lease.0.samples)
+        let text = try await probe.recognize(samples)
         let outcome = await apply(text, lease: lease.1, take: lease.0, store: store) { _, _ in .replaced }
-        guard outcome == .degraded, await probe.started == 1 else {
+        guard outcome == .degraded(.originalClipboardOnly), await probe.started == 1 else {
             throw AudioInputError("A successful supplement result should be offered when replacement is unconfirmed.")
         }
 
-        store.record(samples: [0.6], transcript: "失败原文", credential: nil, now: start)
-        guard let failed = store.begin(now: start) else {
+        store.record(samples: [0.6], transcript: "失败原文", insertion: .copiedToClipboard, now: start)
+        guard let failed = store.begin(now: start), let failedSamples = failed.0.samples else {
             throw AudioInputError("Could not start the network-failure flow.")
         }
         do {
-            _ = try await probe.fail(failed.0.samples)
+            _ = try await probe.fail(failedSamples)
             throw AudioInputError("The failing recognizer should have thrown.")
         } catch let error as AudioInputError {
             guard error.message.contains("网络") else { throw error }
@@ -321,11 +407,11 @@ enum SupplementRecognition {
             throw AudioInputError("A network failure must keep the original retained take.")
         }
 
-        store.record(samples: [0.7], transcript: "取消原文", credential: nil, now: start)
-        guard let hanging = store.begin(now: start) else {
+        store.record(samples: [0.7], transcript: "取消原文", insertion: .copiedToClipboard, now: start)
+        guard let hanging = store.begin(now: start), let hangingSamples = hanging.0.samples else {
             throw AudioInputError("Could not start the cancellation flow.")
         }
-        let task = Task { try await probe.hang(hanging.0.samples) }
+        let task = Task { try await probe.hang(hangingSamples) }
         task.cancel()
         do {
             _ = try await task.value
@@ -343,6 +429,47 @@ enum SupplementRecognition {
         }
         guard late == .discarded, !lateReplace else {
             throw AudioInputError("A cancelled or released supplement result must not be written back.")
+        }
+    }
+
+    @MainActor
+    private static func checkRetryAndApplyCleanup() async throws {
+        let (requests, requested) = AsyncStream<CheckedContinuation<String, Never>>.makeStream()
+        let (writes, written) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let controller = DictationController(recognize: { _ in "" }, insert: { _ in .copiedToClipboard })
+        var applied: [String] = []
+        var obsoleteCorrection = false
+        let first = controller.refine(run: {
+            try await enhance("原文", rerecognize: {
+                await withCheckedContinuation { requested.yield($0) }
+            }, correct: { _ in
+                obsoleteCorrection = true
+                return "stale correction"
+            })
+        }, apply: { result in
+            if let text = result.text { applied.append(text) }
+        })
+        var request = requests.makeAsyncIterator()
+        guard let first, let late = await request.next() else {
+            throw AudioInputError("Could not pause the first refine request.")
+        }
+        controller.cancel()
+        let retry = controller.refine(run: { Result(text: "retry", failures: []) }) { result in
+            if let text = result.text { applied.append(text) }
+            await withCheckedContinuation { written.yield($0) }
+        }
+        late.resume(returning: "stale")
+        await first.value
+        var write = writes.makeAsyncIterator()
+        guard let retry, let finish = await write.next() else {
+            throw AudioInputError("Could not pause the retried replacement.")
+        }
+        controller.cancel()
+        let stayedBusy = controller.isWriting && controller.state == .refining
+        finish.resume()
+        await retry.value
+        guard !obsoleteCorrection, applied == ["retry"], stayedBusy, controller.state == .idle, !controller.isWriting else {
+            throw AudioInputError("A late result must not apply, and cancellation must wait for replacement cleanup.")
         }
     }
 }

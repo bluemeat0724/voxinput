@@ -18,21 +18,24 @@ final class StatusMenu: NSObject {
             ? "\(source.title) · \(QwenRecognizer.defaultModel)" : source.title
         return NSMenuItem(title: title, action: #selector(useSource(_:)), keyEquivalent: "")
     }
-    private let settings = NSMenuItem(title: "服务设置…", action: #selector(openSettings), keyEquivalent: "")
+    private let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: "")
     private let shortcut = NSMenuItem(title: "修改快捷键…", action: #selector(editShortcut), keyEquivalent: "")
     private let quit = NSMenuItem(title: "退出 VoxInput", action: #selector(quitApp), keyEquivalent: "q")
     private let selectSource: (Configuration.Source) throws -> Void
     private let editRecognition: () -> Void
     private let changeShortcut: (String) throws -> Void
     private let startRefine: () -> Void
-    private let refine = NSMenuItem(title: "用补充服务重新识别", action: #selector(refineLast), keyEquivalent: "")
+    private let refine = NSMenuItem(title: "增强上次听写", action: #selector(refineLast), keyEquivalent: "")
+    private let enhancementDetails = NSMenuItem(title: "查看增强详情…", action: #selector(showEnhancementIssue),
+                                                keyEquivalent: "")
+    var enhancementIssue: String?
     private var hotKey = ""
     private var errorMessage: String?
+    private var errorTitle = "上次听写失败"
     private var notice: String?
     private var transcript = ""
     private var shortcutEditor: ShortcutEditor?
     var editingShortcut: Bool { shortcutEditor?.window?.isKeyWindow == true }
-    var revealError: ((String) -> Void)?
 
     init(selectSource: @escaping (Configuration.Source) throws -> Void,
          editRecognition: @escaping () -> Void,
@@ -48,6 +51,9 @@ final class StatusMenu: NSObject {
         status.isEnabled = false
         status.title = "空闲"
         menu.addItem(status)
+        enhancementDetails.target = self
+        enhancementDetails.isHidden = true
+        menu.addItem(enhancementDetails)
         configureLastTranscript()
         menu.addItem(lastTranscript)
         refine.target = self
@@ -71,18 +77,12 @@ final class StatusMenu: NSObject {
         item.menu = menu
     }
 
-    static func refiningStatus(serviceTitle: String?) -> String {
-        let name = serviceTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "补充服务"
-        return "正在补充识别 · \(name)"
-    }
-
     func update(state: DictationController.State, source: Configuration.Source, localModel: LocalModel,
-                hotKey: String, canRefine: Bool, supplementTitle: String? = nil,
-                feedback: FeedbackSnapshot? = nil) {
+                hotKey: String, canRefine: Bool, feedback: FeedbackSnapshot? = nil) {
         self.hotKey = hotKey
         let (label, symbol) = {
             if state == .idle, errorMessage != nil {
-                return ("上次听写失败 · 查看原因", "exclamationmark.circle")
+                return ("\(errorTitle) · 查看原因", "exclamationmark.circle")
             }
             if let feedback, feedback.kind != .hidden {
                 return (feedback.menuTitle, feedback.symbolName)
@@ -96,13 +96,14 @@ final class StatusMenu: NSObject {
                 }
             case .recording: ("正在录音", FeedbackState.symbolName(for: .recording))
             case .recognizing: ("正在识别", FeedbackState.symbolName(for: .recognizing(sourceTitle: "", uploading: false)))
-            case .refining: (Self.refiningStatus(serviceTitle: supplementTitle), FeedbackState.symbolName(for: FeedbackState.refiningKind(serviceTitle: supplementTitle)))
+            case .refining: ("正在增强", "arrow.triangle.2.circlepath")
             case .writing: ("正在输入", FeedbackState.symbolName(for: .writing(.submittingPaste)))
             }
         }()
         status.title = label
         status.action = state == .idle && errorMessage != nil ? #selector(showDictationError) : nil
         status.isEnabled = status.action != nil
+        enhancementDetails.isHidden = state != .idle || enhancementIssue == nil
         let idleIcon = state == .idle && errorMessage == nil ? Self.idleIcon : nil
         item.button?.image = idleIcon ?? NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         item.button?.setAccessibilityLabel("VoxInput，\(label)")
@@ -118,8 +119,9 @@ final class StatusMenu: NSObject {
         lastTranscript.isHidden = transcript.isEmpty || state != .idle
     }
 
-    func setError(_ message: String?) {
+    func setError(_ message: String?, title: String = "上次听写失败") {
         errorMessage = message
+        errorTitle = title
         if message != nil { notice = nil }
     }
 
@@ -138,7 +140,11 @@ final class StatusMenu: NSObject {
     func previewActiveShortcut() { shortcutEditor?.showCurrentShortcut() }
 
     @objc private func showDictationError() {
-        if let errorMessage { revealError?(errorMessage) }
+        if let errorMessage { showError(errorTitle, AudioInputError(errorMessage)) }
+    }
+
+    @objc private func showEnhancementIssue() {
+        if let enhancementIssue { showError("增强详情", AudioInputError(enhancementIssue)) }
     }
 
     @objc private func copyLastTranscript() {
@@ -169,7 +175,7 @@ final class StatusMenu: NSObject {
 
     @objc private func openSettings() { editRecognition() }
 
-    @objc private func editShortcut() {
+    @objc func editShortcut() {
         if shortcutEditor == nil { shortcutEditor = ShortcutEditor(save: changeShortcut) }
         shortcutEditor?.open(current: hotKey)
     }
@@ -213,16 +219,5 @@ final class StatusMenu: NSObject {
         ])
         lastTranscript.view = content
         lastTranscript.isHidden = true
-    }
-
-    static func selfCheck() throws {
-        let deepSeek = refiningStatus(serviceTitle: Configuration.Source.deepSeek.title)
-        guard deepSeek == "正在补充识别 · DeepSeek ASR" else {
-            throw AudioInputError("The in-progress supplement status should include the configured service name.")
-        }
-        guard refiningStatus(serviceTitle: nil) == "正在补充识别 · 补充服务",
-              refiningStatus(serviceTitle: "") == "正在补充识别 · 补充服务" else {
-            throw AudioInputError("A missing supplement title should still describe the in-progress request.")
-        }
     }
 }

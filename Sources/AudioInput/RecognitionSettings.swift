@@ -1,10 +1,43 @@
 import AppKit
 
 @MainActor
-final class RecognitionSettings: NSWindowController, NSWindowDelegate {
+final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private typealias Source = Configuration.Source
     private typealias Recognize = ([Float]) async throws -> String
 
+    private enum Page: Int, CaseIterable {
+        case general, recognition, enhancement, correction, dictionary, memory
+
+        var title: String {
+            switch self {
+            case .general: "通用"
+            case .recognition: "语音识别"
+            case .enhancement: "双击增强"
+            case .correction: "纠错模型"
+            case .dictionary: "词典"
+            case .memory: "Memory"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .general: "gearshape"
+            case .recognition: "waveform"
+            case .enhancement: "arrow.triangle.2.circlepath"
+            case .correction: "text.magnifyingglass"
+            case .dictionary: "book"
+            case .memory: "text.alignleft"
+            }
+        }
+    }
+
+    private let sidebar = NSTableView()
+    private let scroll = NSScrollView()
+    private var pages: [NSStackView] = []
+    private var page = Page.enhancement
+    private let shortcutLabel = NSTextField(labelWithString: "")
+    private let editShortcut = NSButton(title: "修改快捷键…", target: nil, action: nil)
+    private let activeSourceLabel = NSTextField(labelWithString: "")
     private let sources = NSSegmentedControl(
         labels: Configuration.Source.allCases.map {
             switch $0 {
@@ -31,8 +64,24 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private let download = NSButton(title: "下载模型", target: nil, action: nil)
     private let test = NSButton(title: "测试转写", target: nil, action: nil)
     private let localTest = NSButton(title: "测试转写", target: nil, action: nil)
-    private let supplementPicker = NSPopUpButton()
-    private let supplementHint = NSTextField(wrappingLabelWithString: "")
+    private let enableRerecognition = NSButton(checkboxWithTitle: "启用云端 ASR 重识别", target: nil, action: nil)
+    private let rerecognitionService = NSPopUpButton()
+    private let configureServices = NSButton(title: "配置服务…", target: nil, action: nil)
+    private let enhancementStatus = NSTextField(wrappingLabelWithString: "")
+    private let enhancementGesture = NSTextField(wrappingLabelWithString: "")
+    private let enableCorrection = NSButton(checkboxWithTitle: "启用大模型纠错", target: nil, action: nil)
+    private let correctionModel = NSPopUpButton()
+    private let configureCorrection = NSButton(title: "管理模型…", target: nil, action: nil)
+    private let correctionStatus = NSTextField(wrappingLabelWithString: "")
+    private let correctionSettings: CorrectionSettingsView
+    private let useDictionary = NSButton(checkboxWithTitle: "使用词典", target: nil, action: nil)
+    private let manageDictionary = NSButton(title: "管理词典…", target: nil, action: nil)
+    private let dictionaryStatus = NSTextField(wrappingLabelWithString: "")
+    private let dictionarySettings: DictionarySettingsView
+    private let useMemory = NSButton(checkboxWithTitle: "使用 Memory", target: nil, action: nil)
+    private let manageMemory = NSButton(title: "管理 Memory…", target: nil, action: nil)
+    private let memoryStatus = NSTextField(wrappingLabelWithString: "")
+    private let memorySettings: MemorySettingsView
     private let glow = NSButton(checkboxWithTitle: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
     private let save = NSButton(title: "保存", target: nil, action: nil)
     private let cloud = NSStackView()
@@ -43,14 +92,20 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     private var modelDirectory: URL { model.directory(in: preferences) }
     private let recognizeLocal: Recognize
     private let onSave: (Source, CloudProfile, @escaping Recognize, Bool) throws -> Void
+    private let onEditShortcut: () -> Void
     private let onModeChange: (Configuration.Mode) -> Void
     private let onITNChange: (Bool) -> Void
     private let onLocalModelChange: (LocalModel, URL) throws -> Void
     private let onModelInstalled: () -> Void
-    private let onSupplementChange: (Source?) -> Void
-    private var supplementSource: Source?
+    private let onEnhancementChange: (EnhancementSettings) -> Void
+    private var enhancement = EnhancementSettings()
+    private var cloudSources: [Source] = []
+    private var correctionProviders: [CorrectionProvider] = []
+    private var correctionProfilesError: String?
+    private var activeSource = Source.local
     private var source = Source.local
     private var selectOnSave: Source?
+    private var cloudDrafts: [Source: CloudProfile] = [:]
     private var testTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
     private var downloadID: UUID?
@@ -63,26 +118,33 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     init(model: LocalModel, preferences: UserDefaults, mode initialMode: Configuration.Mode, useITN: Bool,
          recognizeLocal: @escaping ([Float]) async throws -> String,
          onSave: @escaping (Configuration.Source, CloudProfile, @escaping ([Float]) async throws -> String, Bool) throws -> Void,
+         onEditShortcut: @escaping () -> Void,
          onModeChange: @escaping (Configuration.Mode) -> Void,
          onITNChange: @escaping (Bool) -> Void,
          onLocalModelChange: @escaping (LocalModel, URL) throws -> Void,
          onModelInstalled: @escaping () -> Void,
-         supplement: Configuration.Source?,
-         onSupplementChange: @escaping (Configuration.Source?) -> Void) {
+         onEnhancementChange: @escaping (EnhancementSettings) -> Void,
+         onSaveCorrectionProviders: @escaping ([CorrectionProvider]) throws -> Void,
+         onSaveDictionary: @escaping ([DictionaryEntry]) throws -> [DictionaryEntry],
+         onSaveMemory: @escaping (String) throws -> String) {
         self.model = model
         self.preferences = preferences
         self.recognizeLocal = recognizeLocal
         self.onSave = onSave
+        self.onEditShortcut = onEditShortcut
         self.onModeChange = onModeChange
         self.onITNChange = onITNChange
         self.onLocalModelChange = onLocalModelChange
         self.onModelInstalled = onModelInstalled
-        self.supplementSource = supplement
-        self.onSupplementChange = onSupplementChange
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 502, height: 500),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        self.onEnhancementChange = onEnhancementChange
+        correctionSettings = CorrectionSettingsView(onSave: onSaveCorrectionProviders)
+        dictionarySettings = DictionarySettingsView(onSave: onSaveDictionary)
+        memorySettings = MemorySettingsView(onSave: onSaveMemory)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 460),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
-        window.title = "服务设置"
+        window.title = "设置"
+        window.contentMinSize = NSSize(width: 590, height: 320)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -90,7 +152,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         sources.target = self
         sources.action = #selector(switchSource)
         sources.setAccessibilityLabel("识别来源配置")
-        window.initialFirstResponder = sources
         modelPicker.addItems(withTitles: LocalModel.supported.map(\.title))
         modelPicker.selectItem(withTitle: model.title)
         modelPicker.target = self
@@ -107,11 +168,36 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         itn.target = self
         itn.action = #selector(changeITN)
         itn.setAccessibilityHelp("仅适用于本地 SenseVoice。关闭后，数字可能以汉字输出。")
-        supplementPicker.target = self
-        supplementPicker.action = #selector(changeSupplement)
-        supplementPicker.setAccessibilityLabel("补充服务")
-        supplementHint.textColor = .secondaryLabelColor
-        supplementHint.maximumNumberOfLines = 4
+        enableRerecognition.target = self
+        enableRerecognition.action = #selector(changeEnhancement(_:))
+        rerecognitionService.target = self
+        rerecognitionService.action = #selector(changeEnhancement(_:))
+        rerecognitionService.setAccessibilityLabel("重识别服务")
+        configureServices.target = self
+        configureServices.action = #selector(configureEnhancementService)
+        enableCorrection.target = self
+        enableCorrection.action = #selector(changeEnhancement(_:))
+        correctionModel.target = self
+        correctionModel.action = #selector(changeEnhancement(_:))
+        correctionModel.setAccessibilityLabel("当前纠错模型")
+        correctionModel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        configureCorrection.target = self
+        configureCorrection.action = #selector(openCorrectionSettings)
+        useDictionary.target = self
+        useDictionary.action = #selector(changeEnhancement(_:))
+        useDictionary.setAccessibilityHelp("大模型纠错时发送已保存的词条。")
+        manageDictionary.target = self
+        manageDictionary.action = #selector(openDictionarySettings)
+        useMemory.target = self
+        useMemory.action = #selector(changeEnhancement(_:))
+        useMemory.setAccessibilityHelp("大模型纠错时发送已保存的 Memory。")
+        manageMemory.target = self
+        manageMemory.action = #selector(openMemorySettings)
+        editShortcut.target = self
+        editShortcut.action = #selector(editHotKey)
+        for label in [enhancementStatus, enhancementGesture, correctionStatus, dictionaryStatus, memoryStatus, activeSourceLabel] {
+            label.textColor = .secondaryLabelColor
+        }
         key.setAccessibilityLabel("API Key")
         base.setAccessibilityLabel("Base URL")
         for field in [key, base] {
@@ -124,11 +210,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         cloudModel.textColor = .secondaryLabelColor
         for label in [message, localTestMessage] {
             label.textColor = .secondaryLabelColor
-            label.maximumNumberOfLines = 3
             label.isSelectable = true
         }
         localTestMessage.isHidden = true
-        modelStatus.maximumNumberOfLines = 3
         modelPath.isSelectable = true
         modelPath.usesSingleLineMode = true
         modelPath.lineBreakMode = .byTruncatingMiddle
@@ -147,7 +231,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             button.target = self
             button.action = action
         }
-        save.keyEquivalent = "\r"
         let keyLabel = NSTextField(labelWithString: "API Key")
         let baseLabel = NSTextField(labelWithString: "Base URL")
         let form = NSGridView(views: [[keyLabel, key], [baseLabel, base]])
@@ -165,10 +248,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             section.spacing = 12
         }
         for view in [form, cloudModel, actions, message] { cloud.addArrangedSubview(view) }
-        let supplementRow = NSStackView(views: [NSTextField(labelWithString: "补充服务"), supplementPicker])
-        supplementRow.spacing = 8
-        for view in [modelRow, directoryActions, modelPath, modelStatus, progress, download, itn, supplementRow,
-                     supplementHint, localTest, localTestMessage] {
+        for view in [modelRow, directoryActions, modelPath, modelStatus, progress, download, itn, localTest, localTestMessage] {
             local.addArrangedSubview(view)
         }
 
@@ -179,36 +259,165 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         glow.action = #selector(changeGlow)
         glow.setAccessibilityLabel("轻微边缘光效")
         glow.setAccessibilityHelp("只在录音开始或结束时显示一次低透明边缘光晕，不会全屏闪烁。系统开启“减少动态效果”时会自动跳过。")
+        let shortcutRow = NSStackView(views: [shortcutLabel, editShortcut])
+        shortcutRow.spacing = 10
+        let serviceRow = NSStackView(views: [NSTextField(labelWithString: "重识别服务"), rerecognitionService,
+                                            configureServices])
+        serviceRow.spacing = 8
+        let retention = NSTextField(wrappingLabelWithString: "启用后，新录制的本地听写音频在内存中保留 5 分钟。")
+        retention.textColor = .secondaryLabelColor
+        let correctionRow = NSStackView(views: [NSTextField(labelWithString: "纠错模型"), correctionModel, configureCorrection])
+        correctionRow.spacing = 8
+        let dictionaryRow = NSStackView(views: [useDictionary, manageDictionary])
+        dictionaryRow.spacing = 8
+        let memoryRow = NSStackView(views: [useMemory, manageMemory])
+        memoryRow.spacing = 8
         let separator = NSBox()
         separator.boxType = .separator
-        let content = NSView()
-        window.contentView = content
-        let body = NSStackView(views: [sources, separator, local, cloud, modeRow, glow])
-        body.orientation = .vertical
-        body.alignment = .leading
-        body.spacing = 15
-        body.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(body)
+        separator.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        pages = [
+            makePage(.general, with: [shortcutRow, modeRow, glow]),
+            makePage(.recognition, with: [activeSourceLabel, sources, local, cloud], fill: [sources, local, cloud]),
+            makePage(.enhancement, with: [enableRerecognition, serviceRow, enhancementStatus, retention, separator,
+                                         enableCorrection, correctionRow, correctionStatus, dictionaryRow,
+                                         dictionaryStatus, memoryRow, memoryStatus, enhancementGesture],
+                     fill: [enhancementStatus, retention, separator, correctionStatus, dictionaryStatus, memoryStatus,
+                            enhancementGesture]),
+            makePage(.correction, with: [correctionSettings], fill: [correctionSettings]),
+            makePage(.dictionary, with: [dictionarySettings], fill: [dictionarySettings]),
+            makePage(.memory, with: [memorySettings], fill: [memorySettings]),
+        ]
         NSLayoutConstraint.activate([
-            body.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22),
-            body.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
-            body.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
-            sources.widthAnchor.constraint(equalTo: body.widthAnchor),
-            separator.widthAnchor.constraint(equalTo: body.widthAnchor),
-            cloud.widthAnchor.constraint(equalTo: body.widthAnchor),
-            local.widthAnchor.constraint(equalTo: body.widthAnchor),
+            correctionRow.widthAnchor.constraint(lessThanOrEqualTo: pages[Page.enhancement.rawValue].widthAnchor),
             form.widthAnchor.constraint(equalTo: cloud.widthAnchor),
             message.widthAnchor.constraint(equalTo: cloud.widthAnchor),
             localTestMessage.widthAnchor.constraint(equalTo: local.widthAnchor),
             modelStatus.widthAnchor.constraint(equalTo: local.widthAnchor),
             modelPath.widthAnchor.constraint(equalTo: local.widthAnchor),
             progress.widthAnchor.constraint(equalTo: local.widthAnchor),
-            supplementHint.widthAnchor.constraint(equalTo: local.widthAnchor),
         ])
+        installPages(in: window)
+        refreshRerecognitionServices()
+        refreshCorrectionModels()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    private func makePage(_ page: Page, with views: [NSView], fill: [NSView] = []) -> NSStackView {
+        let heading = NSTextField(labelWithString: page.title)
+        heading.font = .systemFont(ofSize: 20, weight: .semibold)
+        let stack = NSStackView(views: [heading] + views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.setCustomSpacing(20, after: heading)
+        for view in fill { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        return stack
+    }
+
+    private func installPages(in window: NSWindow) {
+        sidebar.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("SettingsPage")))
+        sidebar.headerView = nil
+        sidebar.style = .sourceList
+        sidebar.rowHeight = 30
+        sidebar.allowsEmptySelection = false
+        sidebar.delegate = self
+        sidebar.dataSource = self
+        sidebar.setAccessibilityLabel("设置页面")
+        let navigation = NSScrollView()
+        navigation.documentView = sidebar
+        navigation.drawsBackground = false
+        let divider = NSBox()
+        divider.boxType = .separator
+        let document = SettingsDocumentView()
+        scroll.documentView = document
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+
+        let content = NSView()
+        window.contentView = content
+        for view in [navigation, divider, scroll] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        let body = NSStackView(views: pages)
+        body.orientation = .vertical
+        body.alignment = .leading
+        body.translatesAutoresizingMaskIntoConstraints = false
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(body)
+        NSLayoutConstraint.activate([
+            navigation.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            navigation.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            navigation.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            navigation.widthAnchor.constraint(equalToConstant: 148),
+            divider.leadingAnchor.constraint(equalTo: navigation.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: content.topAnchor),
+            divider.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            scroll.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            body.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 24),
+            body.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -24),
+            body.topAnchor.constraint(equalTo: document.topAnchor, constant: 22),
+            body.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -22),
+        ] + pages.map { $0.widthAnchor.constraint(equalTo: body.widthAnchor) })
+        window.initialFirstResponder = sidebar
+        sidebar.reloadData()
+        sidebar.selectRowIndexes(IndexSet(integer: Page.enhancement.rawValue), byExtendingSelection: false)
+        showPage(.enhancement)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { Page.allCases.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let page = Page.allCases[row]
+        let cell = NSTableCellView()
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil)
+        icon.setAccessibilityElement(false)
+        let label = NSTextField(labelWithString: page.title)
+        cell.textField = label
+        cell.imageView = icon
+        let rowContent = NSStackView(views: [icon, label])
+        rowContent.spacing = 8
+        rowContent.alignment = .centerY
+        rowContent.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(rowContent)
+        NSLayoutConstraint.activate([
+            rowContent.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 9),
+            rowContent.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
+            rowContent.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 17),
+        ])
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard let selected = Page(rawValue: sidebar.selectedRow) else { return }
+        showPage(selected)
+    }
+
+    private func showPage(_ page: Page) {
+        if page != self.page {
+            window?.makeFirstResponder(sidebar)
+            cancelTest()
+            correctionSettings.cancelTest()
+        }
+        self.page = page
+        for (index, view) in pages.enumerated() { view.isHidden = index != page.rawValue }
+        save.keyEquivalent = page == .recognition && source != .local ? "\r" : ""
+        scroll.layoutSubtreeIfNeeded()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        window?.recalculateKeyViewLoop()
+    }
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard pasteMonitor == nil else { return }
@@ -218,7 +427,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
                   event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                   event.charactersIgnoringModifiers?.lowercased() == "v",
                   let editor = window.firstResponder as? NSText,
-                  editor === self.key.currentEditor() || editor === self.base.currentEditor() else { return event }
+                  editor === self.key.currentEditor() || editor === self.base.currentEditor()
+                      || self.correctionSettings.handlesPaste(in: editor)
+                      || self.dictionarySettings.handlesPaste(in: editor)
+                      || self.memorySettings.handlesPaste(in: editor) else { return event }
             editor.paste(nil)
             return nil
         }
@@ -229,11 +441,53 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         pasteMonitor = nil
     }
 
-    func open(_ source: Configuration.Source, selectAfterSave: Bool = false) {
-        if window?.isVisible != true || self.source != source || selectAfterSave {
+    func update(source: Configuration.Source, shortcut: String, enhancement: EnhancementSettings,
+                cloudSources: [Configuration.Source], correctionProviders: [CorrectionProvider],
+                correctionProfilesError: String?, dictionaryEntries: [DictionaryEntry],
+                dictionaryError: String?, memory: String, memoryError: String?, editable: Bool) {
+        activeSource = source
+        activeSourceLabel.stringValue = "当前识别来源  \(source.title)"
+        shortcutLabel.stringValue = HotKey.displayName(shortcut)
+        shortcutLabel.setAccessibilityLabel("当前快捷键，\(HotKey.displayName(shortcut, spoken: true))")
+        editShortcut.isEnabled = editable
+        let refreshASR = self.enhancement.cloudASRSource != enhancement.cloudASRSource || self.cloudSources != cloudSources
+        let refreshCorrection = self.enhancement.correctionModel != enhancement.correctionModel
+            || self.correctionProviders != correctionProviders
+        self.enhancement = enhancement
+        self.cloudSources = cloudSources
+        self.correctionProviders = correctionProviders
+        self.correctionProfilesError = correctionProfilesError
+        if refreshASR { refreshRerecognitionServices() }
+        if refreshCorrection { refreshCorrectionModels() }
+        correctionSettings.update(providers: correctionProviders, loadError: correctionProfilesError, editable: editable)
+        dictionarySettings.update(entries: dictionaryEntries, loadError: dictionaryError, editable: editable)
+        memorySettings.update(content: memory, loadError: memoryError, editable: editable)
+        enableCorrection.state = enhancement.correctionEnabled ? .on : .off
+        enableCorrection.isEnabled = editable
+        correctionModel.isEnabled = editable && correctionModel.numberOfItems > 1
+        configureCorrection.isEnabled = editable
+        useDictionary.state = enhancement.dictionaryEnabled ? .on : .off
+        useDictionary.isEnabled = editable && enhancement.correctionEnabled
+        manageDictionary.isEnabled = editable
+        useMemory.state = enhancement.memoryEnabled ? .on : .off
+        useMemory.isEnabled = editable && enhancement.correctionEnabled
+        manageMemory.isEnabled = editable
+        enableRerecognition.state = enhancement.cloudASREnabled ? .on : .off
+        enableRerecognition.isEnabled = editable
+        rerecognitionService.isEnabled = editable && !cloudSources.isEmpty
+        configureServices.isEnabled = editable
+        refreshEnhancementStatus()
+    }
+
+    func open(_ source: Configuration.Source, showRecognition: Bool, selectAfterSave: Bool = false) {
+        let visible = window?.isVisible == true
+        if showRecognition || !visible {
             selectOnSave = selectAfterSave ? source : nil
-            sources.selectedSegment = Source.allCases.firstIndex(of: source) ?? 0
-            switchSource()
+            loadSource(source, keepDraft: visible)
+        }
+        if showRecognition {
+            sidebar.selectRowIndexes(IndexSet(integer: Page.recognition.rawValue), byExtendingSelection: false)
+            showPage(.recognition)
         }
         showWindow(nil)
         if #available(macOS 14, *) { NSApp.activate() }
@@ -242,14 +496,23 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func switchSource() {
-        window?.makeFirstResponder(sources)
+        guard Source.allCases.indices.contains(sources.selectedSegment) else { return }
+        loadSource(Source.allCases[sources.selectedSegment], keepDraft: true)
+    }
+
+    private func loadSource(_ next: Source, keepDraft: Bool) {
+        window?.makeFirstResponder(page == .recognition ? sources : sidebar)
+        if keepDraft, source != .local {
+            cloudDrafts[source] = CloudProfile(key: key.stringValue, baseURL: base.stringValue)
+        }
         cancelTest()
-        source = Source.allCases[sources.selectedSegment]
+        source = next
+        sources.selectedSegment = Source.allCases.firstIndex(of: source) ?? 0
+        save.keyEquivalent = page == .recognition && source != .local ? "\r" : ""
         local.isHidden = source != .local
         cloud.isHidden = source == .local
         guard source != .local else {
             refreshDownload()
-            refreshSupplement()
             return
         }
         save.title = selectOnSave == source ? "保存并切换" : "保存"
@@ -259,7 +522,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         cloudModel.isHidden = source == .deepSeek
         message.stringValue = source == .deepSeek ? "测试会向 DeepSeek 发送一段示例音频。" : "测试会发送一段示例音频。"
         do {
-            if let profile = try CloudProfile.load(source) {
+            if let profile = try cloudDrafts[source] ?? CloudProfile.load(source) {
                 key.stringValue = profile.key
                 if source != .deepSeek { base.stringValue = profile.baseURL }
             }
@@ -268,7 +531,12 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func changeHotKeyMode() { onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold) }
+    @objc private func changeHotKeyMode() {
+        onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold)
+        refreshEnhancementStatus()
+    }
+
+    @objc private func editHotKey() { onEditShortcut() }
 
     @objc private func changeGlow() {
         preferences.set(glow.state == .on, forKey: ScreenGlow.enabledKey)
@@ -279,39 +547,99 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
         onITNChange(itn.state == .on)
     }
 
-    @objc private func changeSupplement() {
-        if supplementPicker.indexOfSelectedItem <= 0 {
-            supplementSource = nil
-        } else {
-            supplementSource = (supplementPicker.selectedItem?.representedObject as? String).flatMap(Source.init(rawValue:))
+    @objc private func changeEnhancement(_ sender: NSControl) {
+        var next = enhancement
+        switch sender {
+        case enableRerecognition: next.cloudASREnabled = enableRerecognition.state == .on
+        case rerecognitionService:
+            let choice = rerecognitionService.selectedItem?.representedObject as? String
+            next.cloudASRSource = choice.flatMap(Source.init(rawValue:))
+        case enableCorrection: next.correctionEnabled = enableCorrection.state == .on
+        case useDictionary: next.dictionaryEnabled = useDictionary.state == .on
+        case useMemory: next.memoryEnabled = useMemory.state == .on
+        case correctionModel: next.correctionModel = correctionModel.selectedItem?.representedObject as? CorrectionSelection
+        default: return
         }
-        onSupplementChange(supplementSource)
-        refreshSupplement()
+        onEnhancementChange(next)
     }
 
-    private func refreshSupplement() {
-        supplementPicker.removeAllItems()
-        supplementPicker.addItem(withTitle: "关闭")
-        var selected = 0
-        var foundCurrent = supplementSource == nil
+    @objc private func configureEnhancementService() {
+        open(enhancement.cloudASRSource ?? .plan, showRecognition: true)
+    }
+
+    @objc private func openCorrectionSettings() {
+        sidebar.selectRowIndexes(IndexSet(integer: Page.correction.rawValue), byExtendingSelection: false)
+        showPage(.correction)
+    }
+
+    @objc private func openDictionarySettings() {
+        sidebar.selectRowIndexes(IndexSet(integer: Page.dictionary.rawValue), byExtendingSelection: false)
+        showPage(.dictionary)
+    }
+
+    @objc private func openMemorySettings() {
+        sidebar.selectRowIndexes(IndexSet(integer: Page.memory.rawValue), byExtendingSelection: false)
+        showPage(.memory)
+    }
+
+    private func refreshRerecognitionServices() {
+        rerecognitionService.removeAllItems()
+        rerecognitionService.addItem(withTitle: "选择服务")
+        var selectedIndex = 0
         for candidate in Source.allCases where candidate != .local {
-            let saved = (try? CloudProfile.load(candidate)) != nil
-            if saved || candidate == supplementSource {
-                supplementPicker.addItem(withTitle: candidate.title)
-                supplementPicker.lastItem?.representedObject = candidate.rawValue
-                if candidate == supplementSource {
-                    selected = supplementPicker.numberOfItems - 1
-                    foundCurrent = saved
-                }
+            let saved = cloudSources.contains(candidate)
+            guard saved || candidate == enhancement.cloudASRSource else { continue }
+            rerecognitionService.addItem(withTitle: saved ? candidate.title : "\(candidate.title)（待配置）")
+            rerecognitionService.lastItem?.representedObject = candidate.rawValue
+            if candidate == enhancement.cloudASRSource { selectedIndex = rerecognitionService.numberOfItems - 1 }
+        }
+        rerecognitionService.selectItem(at: selectedIndex)
+    }
+
+    private func refreshCorrectionModels() {
+        correctionModel.removeAllItems()
+        correctionModel.addItem(withTitle: "选择模型")
+        var selectedIndex = 0
+        for provider in correctionProviders {
+            for model in provider.models {
+                let choice = CorrectionSelection(providerID: provider.id, modelID: model)
+                correctionModel.addChoice("\(provider.name) · \(model)", value: choice)
+                if choice == enhancement.correctionModel { selectedIndex = correctionModel.numberOfItems - 1 }
             }
         }
-        supplementPicker.selectItem(at: selected)
-        if supplementPicker.numberOfItems == 1 {
-            supplementHint.stringValue = "请先保存至少一个线上服务，再选择补充服务。补充服务默认关闭，不会改变当前识别来源。"
-        } else if supplementSource != nil, !foundCurrent {
-            supplementHint.stringValue = "无法加载该补充服务配置。请先重新保存后再用。手动触发时会将最近一段本地录音上传到所选服务，默认只在内存中保留 5 分钟。"
+        correctionModel.selectItem(at: selectedIndex)
+    }
+
+    private func refreshEnhancementStatus() {
+        if activeSource != .local {
+            enhancementStatus.stringValue = "云端 ASR 重识别仅适用于本地听写。"
+        } else if let service = enhancement.cloudASRSource, cloudSources.contains(service) {
+            enhancementStatus.stringValue = "重识别时，录音将发送至\(service.title)。"
         } else {
-            supplementHint.stringValue = "补充服务默认关闭，不会改变当前识别来源。在切换模式下双击快捷键，或使用菜单中的「用补充服务重新识别」，会将最近一段本地录音上传到所选服务。录音默认只在内存中保留 5 分钟。"
+            enhancementStatus.stringValue = "待配置。请保存云端语音识别服务，再选择音频接收方。"
+        }
+        if let correctionProfilesError {
+            correctionStatus.stringValue = correctionProfilesError
+        } else if let choice = enhancement.correctionModel, let provider = correctionProviders.first(where: { $0.contains(choice) }),
+           let host = (try? provider.endpoint())?.host {
+            var data = ["转写"]
+            if enhancement.usesDictionary && dictionarySettings.hasSavedEntries { data.append("词典") }
+            if enhancement.usesMemory && memorySettings.hasSavedContent { data.append("Memory") }
+            correctionStatus.stringValue = "\(data.joined(separator: "、"))将发送至\(provider.name)（\(host)）。"
+        } else {
+            correctionStatus.stringValue = "待配置。请保存服务商配置，再选择一个纠错模型。"
+        }
+        dictionaryStatus.isHidden = !enhancement.usesDictionary || dictionarySettings.hasSavedEntries
+        dictionaryStatus.stringValue = dictionarySettings.loadError == nil ? "待配置。请添加词条。" : "词典读取失败。"
+        memoryStatus.isHidden = !enhancement.usesMemory || memorySettings.hasSavedContent
+        memoryStatus.stringValue = memorySettings.loadError == nil ? "待配置。请填写 Memory。" : "Memory 读取失败。"
+        if mode.indexOfSelectedItem == 0 {
+            enhancementGesture.stringValue = "听写完成后，双击快捷键或从菜单选「增强上次听写」。"
+        } else {
+            enhancementGesture.stringValue = "听写完成后，从菜单选「增强上次听写」。"
+        }
+        if activeSource == .local, enhancement.cloudASREnabled, enhancement.correctionEnabled {
+            enhancementGesture.stringValue += "\n两项都可用时，先重识别，再纠错。"
         }
     }
 
@@ -321,9 +649,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
             let (profile, recognizer) = try editedProfile()
             try onSave(source, profile, recognizer, selectOnSave == source)
             if selectOnSave == source { selectOnSave = nil }
+            key.stringValue = profile.key
+            base.stringValue = profile.baseURL
             save.title = "保存"
             message.stringValue = "已保存\(source.title)。"
-            refreshSupplement()
         } catch {
             message.stringValue = error.localizedDescription
         }
@@ -526,6 +855,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         cancelTest()
+        correctionSettings.resetDrafts()
+        dictionarySettings.resetDrafts()
+        memorySettings.resetDrafts()
+        cloudDrafts.removeAll()
         key.stringValue = ""
+        base.stringValue = ""
     }
+}
+
+private final class SettingsDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }

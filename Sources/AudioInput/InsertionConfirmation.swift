@@ -39,6 +39,10 @@ enum InsertionConfirmation {
             return .unreadable
         }
         guard let value = sample.value else { return .unreadable }
+        let duplicated = InsertionSafety.applyingInsertion(
+            to: valueBefore, selection: selection, inserted: inserted + inserted
+        )
+        if value == duplicated?.value { return .diverged }
         if InsertionSafety.canReplace(original: inserted, in: value, range: expected.range) {
             return .confirmed(expected.range)
         }
@@ -47,14 +51,9 @@ enum InsertionConfirmation {
     }
 
     static func conclude(observations: [Observation], hadBaseline: Bool) -> Conclusion {
-        if let confirmed = observations.compactMap({ observation -> NSRange? in
-            if case .confirmed(let range) = observation { return range }
-            return nil
-        }).first {
-            return .confirmed(confirmed)
-        }
         if observations.contains(.cancelled) { return .cancelled }
         if observations.contains(.focusChanged) { return .unverified(.focusChanged) }
+        if case .confirmed(let range) = observations.last { return .confirmed(range) }
         if observations.contains(.diverged) { return .unverified(.valueDiverged) }
         if hadBaseline, observations.contains(.unchanged),
            !observations.contains(.diverged) {
@@ -77,7 +76,9 @@ enum InsertionConfirmation {
         clipboardHold: TimeInterval = clipboardHold,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleep: @escaping (TimeInterval) async -> Void = { interval in
-            try? await Task.sleep(for: .seconds(interval))
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + interval) { continuation.resume() }
+            }
         },
         sample: @escaping () -> Sample,
         afterClipboardHold: (() -> Void)? = nil
@@ -90,15 +91,18 @@ enum InsertionConfirmation {
             return InsertionSafety.applyingInsertion(to: valueBefore, selection: selection, inserted: inserted) != nil
         }()
 
-        func releaseClipboard() {
+        func releaseClipboard() async {
             guard !held else { return }
             held = true
-            afterClipboardHold?()
+            guard let afterClipboardHold else { return }
+            let remaining = clipboardHold - (now() - start)
+            if remaining > 0 { await sleep(remaining) }
+            afterClipboardHold()
         }
 
         while true {
             if Task.isCancelled {
-                releaseClipboard()
+                await releaseClipboard()
                 return .cancelled
             }
             let observation = observe(
@@ -107,24 +111,23 @@ enum InsertionConfirmation {
             observations.append(observation)
             switch observation {
             case .confirmed(let range):
-                releaseClipboard()
-                return .confirmed(range)
+                if afterClipboardHold == nil || now() - start >= clipboardHold {
+                    await releaseClipboard()
+                    return .confirmed(range)
+                }
             case .cancelled:
-                releaseClipboard()
+                await releaseClipboard()
                 return .cancelled
             case .focusChanged:
-                releaseClipboard()
+                await releaseClipboard()
                 return .unverified(.focusChanged)
-            case .diverged:
-                releaseClipboard()
-                return .unverified(.valueDiverged)
-            case .unchanged, .unreadable:
+            case .diverged, .unchanged, .unreadable:
                 break
             }
             let elapsed = now() - start
-            if elapsed >= clipboardHold { releaseClipboard() }
+            if elapsed >= clipboardHold { await releaseClipboard() }
             if elapsed >= deadline {
-                releaseClipboard()
+                await releaseClipboard()
                 return conclude(observations: observations, hadBaseline: hadBaseline)
             }
             await sleep(min(interval, deadline - elapsed))
@@ -149,6 +152,11 @@ enum InsertionConfirmation {
             .confirmed(NSRange(location: 2, length: 2)),
             "A later suffix outside the inserted range should still confirm the insertion."
         )
+        try expect(
+            observe(inserted: inserted, valueBefore: before, selection: selection,
+                    sample: Sample(sameTarget: true, value: "你好🎉🎉世界")),
+            .diverged, "Two copies must not authorize replacing only the first copy."
+        )
 
         // Delayed accessibility readback becomes confirmable.
         var tick = 0
@@ -170,6 +178,15 @@ enum InsertionConfirmation {
                    "A delayed but matching accessibility value should confirm the insertion.")
         try expect(time < 0.8, true, "Confirmation should return before the deadline once evidence appears.")
         try expect(samplesUsed >= 3, true, "The confirmer should poll rather than wait a single fixed delay.")
+
+        time = 0
+        let intermediate = await confirm(
+            inserted: inserted, valueBefore: before, selection: selection,
+            deadline: 0.28, interval: 0.07, now: { time }, sleep: { time += $0 },
+            sample: { Sample(sameTarget: true, value: time == 0 ? "你好" : after) }
+        )
+        try expect(intermediate, .confirmed(NSRange(location: 2, length: 2)),
+                   "An intermediate accessibility value should allow the editor to finish its update.")
 
         // Unreadable target with no baseline: submitted, not a warning and not success.
         time = 0
@@ -250,14 +267,11 @@ enum InsertionConfirmation {
         try expect(cancelled, .cancelled, "A cancelled confirmation must not be reported as success.")
         try expect(seenAfterCancel, false, "Polling must stop after cancellation and must not keep reading later values.")
 
-        // conclude() must not let a later matching value override an earlier divergence.
-        let late = conclude(
-            observations: [.unchanged, .diverged, .confirmed(NSRange(location: 2, length: 2))],
-            hadBaseline: true
+        try expect(
+            conclude(observations: [.confirmed(selection), .diverged], hadBaseline: true),
+            .unverified(.valueDiverged),
+            "An early matching readback must not hide a later duplicate or user edit."
         )
-        // First confirmed in the list would currently win if we scan confirmed first.
-        // A late confirmed after diverged should not be produced by confirm(), which
-        // returns on diverge. conclude() is only for timeout, which has no confirmed.
         try expect(
             conclude(observations: [.unchanged, .unreadable, .unchanged], hadBaseline: true),
             .unverified(.valueUnchanged),
@@ -268,7 +282,6 @@ enum InsertionConfirmation {
             .submitted(.confirmationTimeout),
             "If the field later becomes unreadable, do not treat earlier unchanged samples as a failed write."
         )
-        _ = late
 
         time = 0
         tick = 0
@@ -304,5 +317,19 @@ enum InsertionConfirmation {
         try expect(confirmedHold, .confirmed(NSRange(location: 2, length: 2)),
                    "Clipboard release must not change a confirmed outcome.")
         try expect(released, 1, "The clipboard should be released exactly once.")
+        try expect(time >= 0.2, true, "Early readback must not release the clipboard before its minimum hold.")
+
+        released = 0
+        time = 0
+        let duplicateAfterMatch = await confirm(
+            inserted: inserted, valueBefore: before, selection: selection,
+            deadline: 0.28, interval: 0.07, clipboardHold: 0.2,
+            now: { time }, sleep: { time += $0 },
+            sample: { Sample(sameTarget: true, value: time < 0.07 ? after : "你好🎉🎉世界") },
+            afterClipboardHold: { released += 1 }
+        )
+        try expect(duplicateAfterMatch, .unverified(.valueDiverged),
+                   "A duplicate arriving during clipboard hold must invalidate the early match.")
+        try expect(released, 1, "A rejected duplicate should release the clipboard once.")
     }
 }

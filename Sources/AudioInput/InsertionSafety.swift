@@ -33,20 +33,43 @@ enum ReplacementSubmitReason: String, Equatable {
     case confirmationTimeout = "confirmation-timeout"
     case focusChanged = "focus-changed"
     case valueDiverged = "value-diverged"
+    case cancelled
 }
 
 enum ReplacementFailure: Equatable {
     case notSafe
+    case originalClipboardOnly
+    case originalUnconfirmed
+    case accessibilityDenied
+    case pastePermissionDenied
+    case focusChanged
+    case targetNotEditable
+    case unreadableTarget
+    case textChanged
     case selectionFailed
+    case selectionUnconfirmed
     case textWriteFailed(restored: Bool)
     case unverified
 
-    var logCode: String {
+    var logCode: String { diagnostic.code }
+    var message: String { diagnostic.message }
+
+    private var diagnostic: (code: String, message: String) {
         switch self {
-        case .notSafe: "not-safe"
-        case .selectionFailed: "selection-failed"
-        case .textWriteFailed(let restored): "text-write-failed restored=\(restored ? "true" : "false")"
-        case .unverified: "unverified"
+        case .notSafe: ("not-safe", "无法安全定位原文")
+        case .originalClipboardOnly: ("original-clipboard-only", "原听写仅复制到剪贴板")
+        case .originalUnconfirmed: ("original-unconfirmed", "原听写位置未确认")
+        case .accessibilityDenied: ("accessibility-denied", "缺少辅助功能权限")
+        case .pastePermissionDenied: ("paste-permission-denied", "缺少模拟粘贴权限")
+        case .focusChanged: ("focus-changed", "无法确认原输入框焦点")
+        case .targetNotEditable: ("target-not-editable", "原输入框不支持自动编辑")
+        case .unreadableTarget: ("unreadable-target", "无法读取原文或位置")
+        case .textChanged: ("text-changed", "输入内容或位置已变化")
+        case .selectionFailed: ("selection-failed", "无法选中原文")
+        case .selectionUnconfirmed: ("selection-unconfirmed", "原文选区未确认")
+        case .textWriteFailed(let restored):
+            ("text-write-failed restored=\(restored)", "写入请求失败")
+        case .unverified: ("unverified", "未读到替换结果")
         }
     }
 }
@@ -114,35 +137,82 @@ enum InsertionSafety {
     /// Splits selection and text writes. A failed text write tries to restore the
     /// previous selection only on the same target. Unverified writes are not
     /// hidden by collapsing the selection.
-    /// Accessibility set of selected text is not treated as proof by itself.
-    /// Success still requires a same-target readback of the expected UTF-16 range.
+    /// Both AX writes and directed paste require same-target readback of the expected UTF-16 range.
     @MainActor
     static func replace(
         original: String, replacement: String, range: NSRange, target: ReplacementTarget,
+        directedPaste: Bool = false,
         deadline: TimeInterval = InsertionConfirmation.deadline,
         interval: TimeInterval = InsertionConfirmation.interval,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleep: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(for: .seconds($0)) },
         isCancelled: @escaping () -> Bool = { Task.isCancelled }
     ) async -> ReplacementResult {
+        let path: ReplacementWritePath = directedPaste ? .directedPaste : .axSelectedText
         let trimmed = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !original.isEmpty, target.sameTarget(),
-              let value = target.currentValue(),
-              canReplace(original: original, in: value, range: range) else {
-            return ReplacementResult(outcome: .failed(.notSafe), path: .axSelectedText)
+        let paste = directedPaste ? target.pasteSelectedText : nil
+        guard !isCancelled(), !trimmed.isEmpty, !original.isEmpty, !directedPaste || paste != nil else {
+            return ReplacementResult(outcome: .failed(.notSafe), path: path)
+        }
+        guard target.sameTarget() else {
+            return ReplacementResult(outcome: .failed(.focusChanged), path: path)
+        }
+        guard let value = target.currentValue() else {
+            return ReplacementResult(outcome: .failed(.unreadableTarget), path: path)
+        }
+        guard canReplace(original: original, in: value, range: range) else {
+            return ReplacementResult(outcome: .failed(.textChanged), path: path)
         }
         let previousSelection = target.currentSelection()
         guard target.setSelection(range) else {
-            return ReplacementResult(outcome: .failed(.selectionFailed), path: .axSelectedText)
+            return ReplacementResult(outcome: .failed(.selectionFailed), path: path)
         }
-        guard target.sameTarget() else {
-            return ReplacementResult(outcome: .failed(.textWriteFailed(restored: false)), path: .axSelectedText)
+
+        // Some editors apply accessibility selection changes asynchronously.
+        let selectionStarted = now()
+        var selectionConfirmed = false
+        defer {
+            if !selectionConfirmed {
+                _ = restoreOperationSelection(
+                    previous: previousSelection, operatedRange: range, valueBefore: value, target: target
+                )
+            }
         }
-        guard target.setSelectedText(trimmed) else {
+        while true {
+            guard !isCancelled() else {
+                return ReplacementResult(outcome: .failed(.notSafe), path: path)
+            }
+            guard target.sameTarget() else {
+                return ReplacementResult(outcome: .failed(.focusChanged), path: path)
+            }
+            guard let currentValue = target.currentValue() else {
+                return ReplacementResult(outcome: .failed(.unreadableTarget), path: path)
+            }
+            guard currentValue == value else {
+                return ReplacementResult(outcome: .failed(.textChanged), path: path)
+            }
+            let selection = target.currentSelection()
+            if selection == range {
+                selectionConfirmed = true
+                break
+            }
+            let remaining = deadline - (now() - selectionStarted)
+            guard remaining > 0, selection == nil || selection == previousSelection else {
+                return ReplacementResult(outcome: .failed(.selectionUnconfirmed), path: path)
+            }
+            await sleep(min(interval, remaining))
+        }
+        let written: Bool
+        if let paste {
+            written = await paste(trimmed)
+        } else {
+            written = target.setSelectedText(trimmed)
+        }
+        guard written else {
             let restored = restoreOperationSelection(
                 previous: previousSelection, operatedRange: range, valueBefore: value, target: target
             )
-            return ReplacementResult(outcome: .failed(.textWriteFailed(restored: restored)), path: .axSelectedText)
+            return ReplacementResult(outcome: .failed(.textWriteFailed(restored: restored)), path: path)
         }
         let conclusion = await InsertionConfirmation.confirm(
             inserted: trimmed, valueBefore: value, selection: range,
@@ -156,7 +226,7 @@ enum InsertionSafety {
                 )
             }
         )
-        if canFallbackToDirectedPaste(
+        if !directedPaste, canFallbackToDirectedPaste(
             conclusion, original: original, valueBefore: value, range: range,
             target: target, isCancelled: isCancelled
         ) {
@@ -167,59 +237,7 @@ enum InsertionSafety {
             )
         }
         return finishReplacement(
-            conclusion, paste: false, path: .axSelectedText, fallbackReason: nil,
-            previousSelection: previousSelection, operatedRange: range, valueBefore: value, target: target
-        )
-    }
-
-    /// Directed paste into a previously confirmed range when AX SelectedText is
-    /// not writable. Success still requires a same-target readback.
-    @MainActor
-    static func replaceByPaste(
-        original: String, replacement: String, range: NSRange, target: ReplacementTarget,
-        deadline: TimeInterval = InsertionConfirmation.deadline,
-        interval: TimeInterval = InsertionConfirmation.interval,
-        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        sleep: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(for: .seconds($0)) },
-        isCancelled: @escaping () -> Bool = { Task.isCancelled }
-    ) async -> ReplacementResult {
-        let trimmed = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !original.isEmpty, target.sameTarget(),
-              let value = target.currentValue(),
-              canReplace(original: original, in: value, range: range) else {
-            return ReplacementResult(outcome: .failed(.notSafe), path: .directedPaste)
-        }
-        let previousSelection = target.currentSelection()
-        guard target.setSelection(range) else {
-            return ReplacementResult(outcome: .failed(.selectionFailed), path: .directedPaste)
-        }
-        guard target.sameTarget() else {
-            return ReplacementResult(outcome: .failed(.textWriteFailed(restored: false)), path: .directedPaste)
-        }
-        guard let paste = target.pasteSelectedText else {
-            return ReplacementResult(outcome: .failed(.notSafe), path: .directedPaste)
-        }
-        let pasted = await paste(trimmed)
-        guard pasted else {
-            let restored = restoreOperationSelection(
-                previous: previousSelection, operatedRange: range, valueBefore: value, target: target
-            )
-            return ReplacementResult(outcome: .failed(.textWriteFailed(restored: restored)), path: .directedPaste)
-        }
-        let conclusion = await InsertionConfirmation.confirm(
-            inserted: trimmed, valueBefore: value, selection: range,
-            deadline: deadline, interval: interval, clipboardHold: interval,
-            now: now, sleep: sleep,
-            sample: {
-                InsertionConfirmation.Sample(
-                    sameTarget: target.sameTarget(),
-                    value: target.currentValue(),
-                    cancelled: isCancelled()
-                )
-            }
-        )
-        return finishReplacement(
-            conclusion, paste: true, path: .directedPaste, fallbackReason: nil,
+            conclusion, paste: directedPaste, path: path, fallbackReason: nil,
             previousSelection: previousSelection, operatedRange: range, valueBefore: value, target: target
         )
     }
@@ -248,23 +266,16 @@ enum InsertionSafety {
         sleep: @escaping (TimeInterval) async -> Void, isCancelled: @escaping () -> Bool
     ) async -> ReplacementResult {
         let fallback = "ax-success-value-unchanged"
-        func abort(_ outcome: ReplacementOutcome, confirmation: String? = "value-unchanged") -> ReplacementResult {
+        guard !isCancelled(), let paste = target.pasteSelectedText, target.sameTarget(),
+              let value = target.currentValue(), value == valueBefore,
+              canReplace(original: original, in: value, range: range),
+              target.currentSelection() == range else {
             _ = restoreOperationSelection(
                 previous: previousSelection, operatedRange: range, valueBefore: valueBefore, target: target
             )
             return ReplacementResult(
-                outcome: outcome, path: .axSelectedText, fallbackReason: nil, confirmation: confirmation
+                outcome: .failed(.unverified), path: .axSelectedText, confirmation: "value-unchanged"
             )
-        }
-        guard !isCancelled(), target.sameTarget(),
-              let value = target.currentValue(), value == valueBefore,
-              canReplace(original: original, in: value, range: range),
-              target.currentSelection() == range else {
-            return abort(.failed(.unverified))
-        }
-        guard target.setSelection(range) else { return abort(.failed(.selectionFailed), confirmation: "value-unchanged") }
-        guard target.sameTarget(), !isCancelled(), let paste = target.pasteSelectedText else {
-            return abort(.failed(.unverified))
         }
         let pasted = await paste(trimmed)
         guard pasted else {
@@ -324,7 +335,7 @@ enum InsertionSafety {
         valueBefore: String, target: ReplacementTarget
     ) -> ReplacementResult {
         let outcome = concludeReplacement(conclusion, paste: paste, target: target)
-        if case .failed(.unverified) = outcome, fallbackReason != nil {
+        if case .failed(.unverified) = outcome {
             _ = restoreOperationSelection(
                 previous: previousSelection, operatedRange: operatedRange,
                 valueBefore: valueBefore, target: target
@@ -360,7 +371,7 @@ enum InsertionSafety {
             case .valueUnchanged, .failed: return .failed(.unverified)
             }
         case .cancelled:
-            return .failed(.unverified)
+            return .submitted(.cancelled)
         }
     }
 
@@ -442,28 +453,40 @@ enum InsertionSafety {
         let start = NSRange(location: 2, length: 2)
         let field = MockField(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
 
-        let pasted = await replaceByPaste(original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true), now: now, sleep: sleep)
+        let pasted = await replace(
+            original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true),
+            directedPaste: true, now: now, sleep: sleep
+        )
         try expect(pasted.outcome, .replacedByPaste, "A verified directed paste should succeed.")
         try expect(field.value, "你好👍世界", "Directed paste should write the new text into the confirmed range.")
         try expect(field.selection, NSRange(location: 4, length: 0), "The caret should collapse after a verified paste.")
-        try expect(field.operations, ["read", "select", "paste", "read", "collapse"],
-                   "Directed paste should select, paste, verify, then collapse.")
+        try expect(field.operations, ["read", "select", "read", "paste", "read", "collapse"],
+                   "Directed paste should recheck the text after setting the selection, then paste and verify.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         field.allowPaste = false
-        let failed = await replaceByPaste(original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true), now: now, sleep: sleep)
+        let failed = await replace(
+            original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true),
+            directedPaste: true, now: now, sleep: sleep
+        )
         try expect(failed.outcome, .failed(.textWriteFailed(restored: true)), "A failed paste should try to restore the selection.")
         try expect(field.value, "你好🎉世界", "A failed paste must keep the original text.")
         try expect(field.operations.contains("write"), false, "AX SelectedText must not be used on the paste path.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
-        let unsafe = await replaceByPaste(original: "别处", replacement: "👍", range: start, target: field.target(usePaste: true), now: now, sleep: sleep)
-        try expect(unsafe.outcome, .failed(.notSafe), "An unconfirmed range must not start a directed paste.")
+        let unsafe = await replace(
+            original: "别处", replacement: "👍", range: start, target: field.target(usePaste: true),
+            directedPaste: true, now: now, sleep: sleep
+        )
+        try expect(unsafe.outcome, .failed(.textChanged), "An unconfirmed range must not start a directed paste.")
         try expect(field.operations, ["read"], "An unsafe paste must not set a selection or change the clipboard.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         field.staleReadAfterWrite = true
-        let unverified = await replaceByPaste(original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true), now: now, sleep: sleep)
+        let unverified = await replace(
+            original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true),
+            directedPaste: true, now: now, sleep: sleep
+        )
         try expect(unverified.outcome, .failed(.unverified), "An unverified paste must not be reported as replaced.")
         try expect(field.operations.contains("collapse"), false,
                    "An unverified paste must not collapse the selection.")
@@ -474,7 +497,10 @@ enum InsertionSafety {
         field.staleReadAfterWrite = true
         field.staleReadLimit = 2
         time = 0
-        let delayed = await replaceByPaste(original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true), now: now, sleep: sleep)
+        let delayed = await replace(
+            original: "🎉", replacement: "👍", range: start, target: field.target(usePaste: true),
+            directedPaste: true, now: now, sleep: sleep
+        )
         try expect(delayed.outcome, .replacedByPaste, "A delayed accessibility readback should still confirm a directed paste.")
         try expect(field.value, "你好👍世界", "Delayed confirmation must keep the already-written replacement.")
         try expect(field.operations.filter { $0 == "paste" }.count, 1,
@@ -501,8 +527,8 @@ enum InsertionSafety {
         try expect(field.value, "你好👍世界", "The mock field should contain the new emoji after a successful replace.")
         try expect(field.selection, NSRange(location: 4, length: 0),
                    "The caret should collapse to the UTF-16 end of the new text.")
-        try expect(field.operations, ["read", "select", "write", "read", "collapse"],
-                   "A successful replace should set the range, write, verify, then collapse the caret.")
+        try expect(field.operations, ["read", "select", "read", "write", "read", "collapse"],
+                   "A successful replace should recheck text after setting the range, then write and verify.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         try expect((await replace(original: "🎉", replacement: "A", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
@@ -519,12 +545,62 @@ enum InsertionSafety {
         try expect(field.operations.contains("write"), false, "Text must not be written after a selection failure.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
+        let oldSelection = field.selection
+        time = 0
+        var delayedSelection = field.target()
+        delayedSelection.currentSelection = { time == 0 ? oldSelection : field.selection }
+        let confirmedSelection = await replace(
+            original: "🎉", replacement: "👍", range: start, target: delayedSelection, now: now, sleep: sleep
+        )
+        try expect(confirmedSelection.outcome, .replaced, "A delayed selection should still allow replacement.")
+        try expect(field.operations, ["read", "select", "read", "read", "write", "read", "collapse"],
+                   "Verify the delayed selection before writing once and moving the caret.")
+
+        field.reset(value: "你好🎉世界", selection: oldSelection)
+        time = 0
+        var staleSelection = field.target()
+        staleSelection.currentSelection = { oldSelection }
+        let unconfirmedSelection = await replace(
+            original: "🎉", replacement: "👍", range: start, target: staleSelection,
+            deadline: 0.21, now: now, sleep: sleep
+        )
+        try expect(unconfirmedSelection.outcome, .failed(.selectionUnconfirmed),
+                   "A selection update without matching readback should report the selection problem.")
+        try expect(field.operations.contains("write") || field.operations.contains("restore"), false,
+                   "An unverified selection must not write or restore without proof of ownership.")
+
+        field.reset(value: "你好🎉世界", selection: oldSelection)
+        var cancelled = false
+        var pendingSelection = field.target()
+        pendingSelection.currentSelection = { cancelled ? field.selection : oldSelection }
+        _ = await replace(
+            original: "🎉", replacement: "👍", range: start, target: pendingSelection, now: now,
+            sleep: { _ in cancelled = true }, isCancelled: { cancelled }
+        )
+        try expect(field.selection, oldSelection, "Cancellation should restore an applied selection it still owns.")
+        try expect(field.operations, ["read", "select", "read", "read", "restore"],
+                   "Cancelling during selection confirmation must only restore the original selection.")
+
+        field.reset(value: "你好🎉世界", selection: oldSelection)
+        let movedCaret = NSRange(location: 0, length: 0)
+        time = 0
+        let movedSelection = await replace(
+            original: "🎉", replacement: "👍", range: start, target: delayedSelection, now: now,
+            sleep: { interval in
+                time += interval
+                field.selection = movedCaret
+            }
+        )
+        try expect(movedSelection.outcome, .failed(.selectionUnconfirmed), "A later selection must stop the write.")
+        try expect(field.selection, movedCaret, "A later selection belongs to the user.")
+
+        field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         field.allowWrite = false
         try expect((await replace(original: "🎉", replacement: "👍", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
                    .failed(.textWriteFailed(restored: true)), "A failed text write should try to restore the selection.")
         try expect(field.value, "你好🎉世界", "A failed text write must keep the original text.")
         try expect(field.selection, NSRange(location: 6, length: 0), "The original selection should be restored.")
-        try expect(field.operations, ["read", "select", "write", "read", "restore"],
+        try expect(field.operations, ["read", "select", "read", "write", "read", "restore"],
                    "A failed text write should restore the previous selection on the same target.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
@@ -536,11 +612,11 @@ enum InsertionSafety {
         try expect(field.selection, start, "If restore fails, the replacement selection may remain.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
-        field.staleReadAfterWrite = true
+        field.writeIsNoOp = true
         try expect((await replace(original: "🎉", replacement: "👍", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
-                   .failed(.unverified), "A value that cannot be verified must not be reported as replaced.")
-        try expect(field.operations.contains("collapse"), false,
-                   "An unverified write must not collapse the selection to hide a failed replacement.")
+                   .failed(.unverified), "An unchanged field must not be reported as replaced.")
+        try expect(field.selection, oldSelection,
+                   "When the original value and owned selection are unchanged, restore the pre-replacement selection.")
         try expect(field.operations.filter { $0 == "write" }.count, 1,
                    "An unverified confirmation must not write again.")
 
@@ -574,13 +650,13 @@ enum InsertionSafety {
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         try expect((await replace(original: "别处", replacement: "👍", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
-                   .failed(.notSafe), "An unconfirmed range should not start a replacement.")
+                   .failed(.textChanged), "An unconfirmed range should not start a replacement.")
         try expect(field.operations, ["read"], "An unsafe replace must not set a selection or write text.")
 
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         field.sameTarget = false
         try expect((await replace(original: "🎉", replacement: "👍", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
-                   .failed(.notSafe), "A replacement must not start when the target is no longer focused.")
+                   .failed(.focusChanged), "A replacement must not start when the target is no longer focused.")
         try expect(field.value, "你好🎉世界", "A changed focus must not be written or restored onto.")
         try expect(field.operations.contains("select") || field.operations.contains("write") || field.operations.contains("restore"),
                    false, "A changed focus must not be written or restored onto.")
@@ -588,7 +664,7 @@ enum InsertionSafety {
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         field.dropTargetAfterSelect = true
         try expect((await replace(original: "🎉", replacement: "👍", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
-                   .failed(.textWriteFailed(restored: false)), "A focus change after selection must not write or restore on the new target.")
+                   .failed(.focusChanged), "A focus change after selection must not write or restore on the new target.")
         try expect(field.value, "你好🎉世界", "A focus change after selection must keep the original text.")
         try expect(field.operations, ["read", "select"], "Text must not be written or restored after the target changes.")
 
@@ -598,7 +674,7 @@ enum InsertionSafety {
         try expect((await replace(original: "🎉", replacement: "👍", range: start, target: field.target(), now: now, sleep: sleep)).outcome,
                    .failed(.textWriteFailed(restored: false)), "A focus change during a failed write must not restore onto the new target.")
         try expect(field.value, "你好🎉世界", "A failed write after a focus change must keep the original text.")
-        try expect(field.operations, ["read", "select", "write"], "A new focus must not receive a selection restore.")
+        try expect(field.operations, ["read", "select", "read", "write"], "A new focus must not receive a selection restore.")
     }
 
     @MainActor
@@ -697,8 +773,8 @@ enum InsertionSafety {
             target: field.target(usePaste: true), now: now, sleep: sleep,
             isCancelled: { field.cancelled }
         )
-        try expect(cancelled.outcome, .failed(.unverified),
-                   "A cancelled replacement must not be reported as success.")
+        try expect(cancelled.outcome, .submitted(.cancelled),
+                   "Cancellation after an AX write must report submission without confirming it.")
         try expect(cancelled.confirmation, "cancelled", "Cancellation should be visible in the public confirmation reason.")
         try expect(field.operations.filter { $0 == "paste" }.count, 0, "Cancellation must not start a directed paste.")
         try expect(field.value, "你好🎉世界", "A cancelled replacement must keep the original text.")

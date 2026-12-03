@@ -29,14 +29,128 @@ struct Configuration {
 
     static let dataDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/audio_input", isDirectory: true)
+    static let profileDirectory = dataDirectory.appendingPathComponent("profiles", isDirectory: true)
     static let defaultHotKey = "ctrl+opt+space"
+
+    static func saveProfile(_ data: Data, at destination: URL) throws {
+        let files = FileManager.default
+        let directory = destination.deletingLastPathComponent()
+        try files.createDirectory(at: directory, withIntermediateDirectories: true,
+                                  attributes: [.posixPermissions: 0o700])
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let staging = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: staging) }
+        try data.write(to: staging, options: .withoutOverwriting)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
+        guard rename(staging.path, destination.path) == 0 else { throw POSIXError(.EIO) }
+    }
+
+    static func saveProfile<T: Encodable>(_ profile: T, at destination: URL) throws {
+        try saveProfile(JSONEncoder().encode(profile), at: destination)
+    }
+}
+
+struct EnhancementSettings: Equatable {
+    var cloudASREnabled = false
+    var cloudASRSource: Configuration.Source?
+    var correctionEnabled = false
+    var correctionModel: CorrectionSelection?
+    var dictionaryEnabled = false
+    var memoryEnabled = false
+
+    var usesDictionary: Bool { correctionEnabled && dictionaryEnabled }
+    var usesMemory: Bool { correctionEnabled && memoryEnabled }
+
+    private static let key = "enhancementSettings"
+    private static let legacyKey = "supplementSource"
+
+    static func load(from preferences: UserDefaults) -> Self {
+        if preferences.object(forKey: key) != nil {
+            let record = preferences.dictionary(forKey: key)
+            let source = (record?["cloudASRSource"] as? String).flatMap(Configuration.Source.init(rawValue:))
+            let model: CorrectionSelection?
+            if let raw = record?["correctionProviderID"] as? String, let providerID = UUID(uuidString: raw),
+               let modelID = record?["correctionModelID"] as? String, !modelID.isEmpty {
+                model = CorrectionSelection(providerID: providerID, modelID: modelID)
+            } else {
+                model = nil
+            }
+            return Self(cloudASREnabled: record?["cloudASREnabled"] as? Bool == true,
+                        cloudASRSource: source == .local ? nil : source,
+                        correctionEnabled: record?["correctionEnabled"] as? Bool == true,
+                        correctionModel: model,
+                        dictionaryEnabled: record?["dictionaryEnabled"] as? Bool == true,
+                        memoryEnabled: record?["memoryEnabled"] as? Bool == true)
+        }
+
+        let legacy = preferences.string(forKey: legacyKey).flatMap(Configuration.Source.init(rawValue:))
+        let source = legacy == .local ? nil : legacy
+        let migrated = Self(cloudASREnabled: source != nil, cloudASRSource: source)
+        migrated.save(in: preferences)
+        return migrated
+    }
+
+    func save(in preferences: UserDefaults) {
+        var record: [String: Any] = [
+            "cloudASREnabled": cloudASREnabled, "correctionEnabled": correctionEnabled,
+            "dictionaryEnabled": dictionaryEnabled, "memoryEnabled": memoryEnabled,
+        ]
+        if let cloudASRSource { record["cloudASRSource"] = cloudASRSource.rawValue }
+        if let correctionModel {
+            record["correctionProviderID"] = correctionModel.providerID.uuidString
+            record["correctionModelID"] = correctionModel.modelID
+        }
+        preferences.set(record, forKey: Self.key)
+    }
+
+    static func selfCheck() throws {
+        let suite = "local.audio-input.self-check.\(UUID())"
+        guard let preferences = UserDefaults(suiteName: suite) else {
+            throw AudioInputError("Could not open isolated enhancement preferences.")
+        }
+        defer { preferences.removePersistentDomain(forName: suite) }
+        for raw in [nil, "local", "invalid", "deepseek", "plan", "pay-as-you-go"] as [String?] {
+            preferences.removeObject(forKey: key)
+            preferences.set(raw, forKey: legacyKey)
+            let source = raw.flatMap(Configuration.Source.init(rawValue:))
+            let expected = source == .local ? nil : source
+            var migrated = load(from: preferences)
+            guard migrated == Self(cloudASREnabled: expected != nil, cloudASRSource: expected) else {
+                throw AudioInputError("Legacy ASR selection was migrated incorrectly.")
+            }
+            migrated.cloudASREnabled = false
+            migrated.save(in: preferences)
+            guard let reopened = UserDefaults(suiteName: suite), load(from: reopened) == migrated else {
+                throw AudioInputError("Disabling migrated ASR must survive reopening preferences.")
+            }
+        }
+        preferences.set(["correctionEnabled": true], forKey: key)
+        let upgraded = load(from: preferences)
+        guard upgraded.correctionEnabled, !upgraded.usesDictionary, !upgraded.usesMemory else {
+            throw AudioInputError("Existing correction settings must leave dictionary and Memory off by default.")
+        }
+        var selected = Self(cloudASREnabled: true, cloudASRSource: .plan, correctionEnabled: true,
+                            correctionModel: .init(providerID: UUID(), modelID: "vendor/model"),
+                            dictionaryEnabled: true, memoryEnabled: true)
+        selected.save(in: preferences)
+        guard load(from: preferences) == selected, load(from: preferences).usesDictionary,
+              load(from: preferences).usesMemory else {
+            throw AudioInputError("The correction model, dictionary, and Memory options must survive reopening settings.")
+        }
+        selected.correctionEnabled = false
+        selected.save(in: preferences)
+        let paused = load(from: preferences)
+        guard paused.dictionaryEnabled, paused.memoryEnabled, !paused.usesDictionary, !paused.usesMemory else {
+            throw AudioInputError("Disabling correction must pause dictionary and Memory while retaining their options.")
+        }
+    }
 }
 
 struct CloudProfile: Codable {
     let key: String
     let baseURL: String
 
-    private static let directory = Configuration.dataDirectory.appendingPathComponent("profiles", isDirectory: true)
+    private static let directory = Configuration.profileDirectory
 
     func recognizer(for source: Configuration.Source) throws -> ([Float]) async throws -> String {
         if source == .deepSeek { return try DeepSeekRecognizer(key: key).recognize }
@@ -53,25 +167,13 @@ struct CloudProfile: Codable {
             try profile.save(source)
             return profile
         } catch {
-            throw AudioInputError("无法读取\(source.title)配置。请在服务设置中重新保存。")
+            throw AudioInputError("无法读取\(source.title)配置。请在设置的「语音识别」中重新保存。")
         }
     }
 
     func save(_ source: Configuration.Source) throws {
-        let files = FileManager.default
-        let directory = Self.directory
         do {
-            try files.createDirectory(at: directory, withIntermediateDirectories: true,
-                                      attributes: [.posixPermissions: 0o700])
-            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            let staging = directory.appendingPathComponent(UUID().uuidString)
-            defer { try? files.removeItem(at: staging) }
-            try JSONEncoder().encode(self).write(to: staging, options: .withoutOverwriting)
-            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
-            let destination = directory.appendingPathComponent(source.rawValue + ".json")
-            guard rename(staging.path, destination.path) == 0 else {
-                throw POSIXError(.EIO)
-            }
+            try Configuration.saveProfile(self, at: Self.directory.appendingPathComponent(source.rawValue + ".json"))
         } catch {
             throw AudioInputError("无法保存\(source.title)配置。请检查配置目录的写入权限和可用空间。")
         }
