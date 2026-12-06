@@ -180,10 +180,12 @@ enum LocalModel: String, CaseIterable {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var sha = SHA256()
-        while let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty {
+        while try autoreleasepool(invoking: {
             try Task.checkCancellation()
+            guard let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
             sha.update(data: bytes)
-        }
+            return true
+        }) {}
         guard sha.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else {
             throw AudioInputError("模型校验失败。请重新下载。")
         }
@@ -225,6 +227,7 @@ enum LocalModel: String, CaseIterable {
 
     static func selfCheck() async throws {
         for model in allCases { try model.checkInstall() }
+        try await checkVerify()
         let model = Self.senseVoice
         let manager = FileManager.default
         let configuration = URLSessionConfiguration.ephemeral
@@ -283,6 +286,31 @@ enum LocalModel: String, CaseIterable {
         guard isInstalled(in: directory), try Data(contentsOf: model) == existing,
               try Data(contentsOf: unrelated) == existing else {
             throw AudioInputError("Model installation did not preserve existing files.")
+        }
+    }
+
+    private static func checkVerify() async throws {
+        let manager = FileManager.default
+        let file = manager.temporaryDirectory.appendingPathComponent("asr-verify-check-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: file) }
+        // Span multiple 1 MiB read chunks to exercise the chunked autoreleasepool loop.
+        let payload = Data((0..<(2 * 1_048_576 + 137)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try payload.write(to: file)
+        let expected = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        try verify(file, sha256: expected)
+        do {
+            try verify(file, sha256: String(repeating: "0", count: 64))
+            throw AudioInputError("Model checksum verification accepted a mismatched digest.")
+        } catch let error as AudioInputError where error.message.contains("校验失败") {
+        }
+        let cancelled = Task {
+            try verify(file, sha256: expected)
+        }
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            throw AudioInputError("Model checksum verification ignored task cancellation.")
+        } catch is CancellationError {
         }
     }
 

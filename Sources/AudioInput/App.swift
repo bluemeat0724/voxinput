@@ -169,6 +169,7 @@ final class App: NSObject, NSApplicationDelegate {
             guard transcripts == [expected, failedPaste] else {
                 throw AudioInputError("Dictation did not retain only non-empty transcripts.")
             }
+            try await DictationController.selfCheck()
             try EnhancementSettings.selfCheck()
             try RefineGesture.selfCheck()
             try await RefineTakeStore.selfCheck()
@@ -191,6 +192,7 @@ final class App: NSObject, NSApplicationDelegate {
                 throw AudioInputError("Shortcut capture returned an unexpected combination.")
             }
             try CommandGesture.selfCheck()
+            try await HotKey.selfCheck()
             print("Shortcut capture check passed.")
             try await QwenRecognizer.selfCheck()
             print("Qwen, DeepSeek and Gemini ASR request and response checks passed.")

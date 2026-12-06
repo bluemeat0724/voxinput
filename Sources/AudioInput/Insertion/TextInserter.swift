@@ -37,15 +37,8 @@ struct TextInserter {
         let field = element("AXEditableAncestor", of: focus) ?? focus
 
         let originalChange = pasteboard.changeCount
-        var snapshot: [NSPasteboardItem] = []
-        for item in pasteboard.pasteboardItems ?? [] {
-            let copy = NSPasteboardItem()
-            for type in item.types {
-                guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
-                    throw AudioInputError("The clipboard could not be preserved.")
-                }
-            }
-            snapshot.append(copy)
+        guard let snapshot = Self.snapshotClipboard(from: pasteboard) else {
+            throw AudioInputError("The clipboard could not be preserved.")
         }
         guard pasteboard.changeCount == originalChange else {
             throw AudioInputError("The clipboard changed before insertion.")
@@ -65,14 +58,9 @@ struct TextInserter {
         guard pasteboard.changeCount == originalChange else {
             throw AudioInputError("The clipboard changed before insertion.")
         }
-        pasteboard.clearContents()
-        let staged = pasteboard.setString(text, forType: .string)
-        let ownedChange = pasteboard.changeCount
+        let (staged, ownedChange) = Self.stageClipboard(text, on: pasteboard)
         guard staged else {
-            if pasteboard.changeCount == ownedChange {
-                pasteboard.clearContents()
-                if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
-            }
+            Self.restoreClipboard(snapshot, to: pasteboard, ifChangeCountIs: ownedChange)
             throw AudioInputError("Could not write to the clipboard.")
         }
         let sent = paste.send()
@@ -83,23 +71,23 @@ struct TextInserter {
                     continuation.resume()
                 }
             }
-            if pasteboard.changeCount == ownedChange {
-                pasteboard.clearContents()
-                if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
-            }
+            Self.restoreClipboard(snapshot, to: pasteboard, ifChangeCountIs: ownedChange)
             throw AudioInputError("输入框未接受粘贴请求。")
         }
         // Paste has no delivery acknowledgment. Poll accessibility evidence up to a
         // bound instead of waiting one fixed interval and deciding once.
+        let placeholderResetText = (selection?.length == 0 && (selection?.location ?? 0) > 0) ? text : nil
         let conclusion = await InsertionConfirmation.confirm(
             inserted: text, valueBefore: valueBefore, selection: selection,
+            allowPlaceholderReset: true,
             sample: { [self] in
-                self.confirmationSample(pid: pid, focus: focus, field: field, app: app)
+                self.confirmationSample(
+                    pid: pid, focus: focus, field: field, app: app,
+                    placeholderResetText: placeholderResetText
+                )
             },
             afterClipboardHold: {
-                guard pasteboard.changeCount == ownedChange else { return }
-                pasteboard.clearContents()
-                if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
+                Self.restoreClipboard(snapshot, to: pasteboard, ifChangeCountIs: ownedChange)
             }
         )
         if conclusion == .submitted(.unreadableTarget) {
@@ -112,7 +100,8 @@ struct TextInserter {
         _ sample: () throws -> (value: String?, selection: NSRange?)
     ) async throws -> (value: String?, selection: NSRange?) {
         let first = try sample()
-        if let value = first.value, let selection = first.selection, NSMaxRange(selection) <= value.utf16.count {
+        if let value = first.value, let selection = first.selection,
+           InsertionSafety.isValidRange(selection, utf16Count: value.utf16.count) {
             return first
         }
         try await Task.sleep(for: .seconds(InsertionConfirmation.interval))
@@ -174,15 +163,8 @@ struct TextInserter {
     ) async -> Bool {
         let pasteboard = NSPasteboard.general
         let originalChange = pasteboard.changeCount
-        var snapshot: [NSPasteboardItem] = []
-        for item in pasteboard.pasteboardItems ?? [] {
-            let copy = NSPasteboardItem()
-            for type in item.types {
-                guard let data = item.data(forType: type), copy.setData(data, forType: type) else { return false }
-            }
-            snapshot.append(copy)
-        }
-        guard pasteboard.changeCount == originalChange else { return false }
+        guard let snapshot = Self.snapshotClipboard(from: pasteboard),
+              pasteboard.changeCount == originalChange else { return false }
         let app = AXUIElementCreateApplication(credential.pid)
         guard let paste = pasteAction(for: app, pid: credential.pid) else { return false }
         guard let focus = element(kAXFocusedUIElementAttribute, of: app) else { return false }
@@ -192,14 +174,9 @@ struct TextInserter {
               let value = stringAttribute(kAXValueAttribute, of: field),
               InsertionSafety.canReplace(original: credential.transcript, in: value, range: credential.utf16Range),
               pasteboard.changeCount == originalChange else { return false }
-        let clearedChange = pasteboard.clearContents()
-        let staged = pasteboard.setString(text, forType: .string)
-        let ownedChange = staged ? pasteboard.changeCount : clearedChange
+        let (staged, ownedChange) = Self.stageClipboard(text, on: pasteboard)
         defer {
-            if pasteboard.changeCount == ownedChange {
-                pasteboard.clearContents()
-                if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
-            }
+            Self.restoreClipboard(snapshot, to: pasteboard, ifChangeCountIs: ownedChange)
         }
         guard staged, !isCancelled(), isCurrentTarget(credential, app: app, field: field),
               selectedRange(of: field) == credential.utf16Range,
@@ -263,7 +240,8 @@ struct TextInserter {
     }
 
     private func confirmationSample(
-        pid: pid_t, focus: AXUIElement, field: AXUIElement, app: AXUIElement
+        pid: pid_t, focus: AXUIElement, field: AXUIElement, app: AXUIElement,
+        placeholderResetText: String? = nil
     ) -> InsertionConfirmation.Sample {
         // The focused child element can be replaced after a paste; the editable
         // ancestor is the stable target. Do not treat that identity change as a
@@ -280,9 +258,13 @@ struct TextInserter {
         guard CFEqual(field, currentField) else {
             return .init(sameTarget: false, value: nil, cancelled: Task.isCancelled)
         }
+        let value = stringAttribute(kAXValueAttribute, of: currentField)
+        let selection = (placeholderResetText != nil && value == placeholderResetText)
+            ? selectedRange(of: currentField) : nil
         return .init(
             sameTarget: true,
-            value: stringAttribute(kAXValueAttribute, of: currentField),
+            value: value,
+            selection: selection,
             cancelled: Task.isCancelled
         )
     }
@@ -301,6 +283,37 @@ struct TextInserter {
         case .cancelled:
             .unverified(.failed)
         }
+    }
+
+    private static func snapshotClipboard(from pasteboard: NSPasteboard) -> [NSPasteboardItem]? {
+        var snapshot: [NSPasteboardItem] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
+                    return nil
+                }
+            }
+            snapshot.append(copy)
+        }
+        return snapshot
+    }
+
+    private static func stageClipboard(
+        _ text: String, on pasteboard: NSPasteboard,
+        write: (NSPasteboard, String) -> Bool = { $0.setString($1, forType: .string) }
+    ) -> (staged: Bool, ownedChange: Int) {
+        let clearedChange = pasteboard.clearContents()
+        let staged = write(pasteboard, text)
+        return (staged, staged ? pasteboard.changeCount : clearedChange)
+    }
+
+    private static func restoreClipboard(
+        _ snapshot: [NSPasteboardItem], to pasteboard: NSPasteboard, ifChangeCountIs ownedChange: Int
+    ) {
+        guard pasteboard.changeCount == ownedChange else { return }
+        pasteboard.clearContents()
+        if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
     }
 
     private static func copy(_ text: String, to pasteboard: NSPasteboard) throws {
@@ -398,6 +411,56 @@ struct TextInserter {
         guard case .copiedToClipboard = outcome else {
             throw AudioInputError("A clipboard-only insertion must not be treated as a confirmed replacement target.")
         }
+
+        // Clipboard restore ownership: failed staging after an external write must not overwrite the external write.
+        try copy("旧内容", to: pasteboard)
+        guard let preserved = snapshotClipboard(from: pasteboard) else {
+            throw AudioInputError("Could not snapshot clipboard for ownership check.")
+        }
+        let externalOverwrite = stageClipboard("临时文本", on: pasteboard) { board, _ in
+            board.clearContents()
+            _ = board.setString("外部新内容", forType: .string)
+            return false
+        }
+        restoreClipboard(preserved, to: pasteboard, ifChangeCountIs: externalOverwrite.ownedChange)
+        guard !externalOverwrite.staged, pasteboard.string(forType: .string) == "外部新内容" else {
+            throw AudioInputError("Failed clipboard staging must not overwrite a newer external clipboard write.")
+        }
+
+        // Failed staging without an external write must still restore the original snapshot.
+        try copy("旧内容", to: pasteboard)
+        guard let preservedLocalFailure = snapshotClipboard(from: pasteboard) else {
+            throw AudioInputError("Could not snapshot clipboard for local failure check.")
+        }
+        let localFailure = stageClipboard("临时文本", on: pasteboard) { _, _ in false }
+        restoreClipboard(preservedLocalFailure, to: pasteboard, ifChangeCountIs: localFailure.ownedChange)
+        guard !localFailure.staged, pasteboard.string(forType: .string) == "旧内容" else {
+            throw AudioInputError("Failed clipboard staging without external changes did not restore the snapshot.")
+        }
+
+        // Successful staging must restore when unchanged, and preserve external writes when changed.
+        guard let preservedSuccess = snapshotClipboard(from: pasteboard) else {
+            throw AudioInputError("Could not snapshot clipboard for success restore check.")
+        }
+        let stagedOK = stageClipboard("临时文本", on: pasteboard)
+        guard stagedOK.staged, pasteboard.string(forType: .string) == "临时文本" else {
+            throw AudioInputError("Clipboard staging did not write the temporary text.")
+        }
+        restoreClipboard(preservedSuccess, to: pasteboard, ifChangeCountIs: stagedOK.ownedChange)
+        guard pasteboard.string(forType: .string) == "旧内容" else {
+            throw AudioInputError("Clipboard restore did not restore the original snapshot.")
+        }
+
+        guard let preservedAfterExternal = snapshotClipboard(from: pasteboard) else {
+            throw AudioInputError("Could not snapshot clipboard for post-stage external write check.")
+        }
+        let stagedThenExternal = stageClipboard("临时文本", on: pasteboard)
+        try copy("用户复制", to: pasteboard)
+        restoreClipboard(preservedAfterExternal, to: pasteboard, ifChangeCountIs: stagedThenExternal.ownedChange)
+        guard stagedThenExternal.staged, pasteboard.string(forType: .string) == "用户复制" else {
+            throw AudioInputError("Clipboard restore overwrote content written by another app after staging.")
+        }
+
         try await InsertionConfirmation.selfCheck()
     }
 }

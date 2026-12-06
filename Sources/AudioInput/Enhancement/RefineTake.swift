@@ -14,19 +14,35 @@ final class RefineTakeStore {
 
     typealias Lease = UUID
 
+    private let clock: () -> TimeInterval
+    private let sleep: (Duration) async throws -> Void
     private var take: Take?
     private var activeLease: Lease?
     private var expiry: Task<Void, Never>?
+    private var expiryID: UInt64 = 0
     var onAvailabilityChange: (() -> Void)?
 
-    func current(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Take? {
-        prune(now: now)
+    init(
+        clock: @escaping () -> TimeInterval = RefineTakeStore.continuousSeconds,
+        sleep: @escaping (Duration) async throws -> Void = { try await ContinuousClock().sleep(for: $0) }
+    ) {
+        self.clock = clock
+        self.sleep = sleep
+    }
+
+    /// Monotonic continuous time (including system sleep), matching `ContinuousClock`.
+    private nonisolated static func continuousSeconds() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
+    }
+
+    func current(now: TimeInterval? = nil) -> Take? {
+        prune(now: now ?? clock())
         return take
     }
 
     func record(
         source: Configuration.Source = .local, samples: [Float]?, transcript: String, insertion: InsertionOutcome,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        now: TimeInterval? = nil
     ) {
         activeLease = nil
         expire(notify: false)
@@ -36,16 +52,27 @@ final class RefineTakeStore {
             return
         }
         let audio = source == .local && samples?.isEmpty == false ? samples : nil
-        take = Take(source: source, samples: audio, transcript: transcript, capturedAt: now, insertion: insertion)
+        let capturedAt = now ?? clock()
+        let timerStart = clock()
+        take = Take(source: source, samples: audio, transcript: transcript, capturedAt: capturedAt, insertion: insertion)
+        expiryID &+= 1
+        let currentExpiry = expiryID
+        let sleep = self.sleep
         expiry = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(Self.lifetime)) } catch { return }
-            self?.prune(now: ProcessInfo.processInfo.systemUptime)
+            while let self, !Task.isCancelled, self.expiryID == currentExpiry {
+                let elapsed = self.clock() - timerStart
+                if elapsed < 0 || elapsed >= Self.lifetime {
+                    self.prune(now: capturedAt + elapsed)
+                    return
+                }
+                do { try await sleep(.seconds(Self.lifetime - elapsed)) } catch { return }
+            }
         }
         onAvailabilityChange?()
     }
 
-    func begin(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (Take, Lease)? {
-        guard activeLease == nil, let take = current(now: now) else { return nil }
+    func begin(now: TimeInterval? = nil) -> (Take, Lease)? {
+        guard activeLease == nil, let take = current(now: now ?? clock()) else { return nil }
         let lease = Lease()
         activeLease = lease
         return (take, lease)
@@ -82,6 +109,7 @@ final class RefineTakeStore {
 
     /// Stops new triggers and drops the live take. An in-flight lease can still finish.
     private func expire(notify: Bool) {
+        expiryID &+= 1
         expiry?.cancel()
         expiry = nil
         let changed = take != nil
@@ -179,6 +207,58 @@ final class RefineTakeStore {
         store.record(samples: [0.7], transcript: "   ", insertion: .copiedToClipboard, now: start)
         guard store.current(now: start) == nil else {
             throw AudioInputError("A blank transcript should not be retained for refine.")
+        }
+
+        // Unified continuous clock: expiry across sleep, early wakeup reschedule, and replacement ownership.
+        do {
+            var fakeNow = 1_000.0
+            var requestedSleeps: [Duration] = []
+            let (sleeps, yieldSleep) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            let timedStore = RefineTakeStore(clock: { fakeNow }, sleep: { duration in
+                requestedSleeps.append(duration)
+                await withCheckedContinuation { yieldSleep.yield($0) }
+            })
+            var sleepIterator = sleeps.makeAsyncIterator()
+            var timedChanges = 0
+            timedStore.onAvailabilityChange = { timedChanges += 1 }
+
+            // 1. Early wakeup reschedules for the remaining duration; full continuous lifetime expires
+            // while preserving an active refine lease.
+            timedStore.record(samples: [0.1], transcript: "休眠唤醒", insertion: .copiedToClipboard)
+            guard let lease = timedStore.begin()?.1,
+                  let expiryTask = timedStore.expiry,
+                  let firstSleep = await sleepIterator.next() else {
+                throw AudioInputError("RefineTakeStore did not schedule an expiry sleep.")
+            }
+            fakeNow += 180
+            firstSleep.resume()
+            guard let secondSleep = await sleepIterator.next() else {
+                throw AudioInputError("RefineTakeStore did not reschedule after an early expiry wakeup.")
+            }
+            guard timedStore.current() != nil,
+                  requestedSleeps == [.seconds(300), .seconds(120)] else {
+                throw AudioInputError("Early wakeup expired the take prematurely or slept an unexpected duration.")
+            }
+            fakeNow += 120
+            secondSleep.resume()
+            await expiryTask.value
+            guard timedStore.current() == nil, timedStore.isValid(lease), timedChanges == 2 else {
+                throw AudioInputError("Expiry timer did not drop the take or keep the active refine lease.")
+            }
+
+            // 2. Stale expiry task waking right as a replacement take is recorded must not expire the replacement.
+            timedStore.record(samples: [0.2], transcript: "旧段", insertion: .copiedToClipboard)
+            guard let staleExpiry = timedStore.expiry, let staleSleep = await sleepIterator.next() else {
+                throw AudioInputError("RefineTakeStore did not schedule expiry for replacement race check.")
+            }
+            fakeNow += Self.lifetime
+            staleSleep.resume()
+            timedStore.record(samples: [0.3], transcript: "新段", insertion: .copiedToClipboard)
+            await staleExpiry.value
+            guard timedStore.current()?.transcript == "新段" else {
+                throw AudioInputError("Stale expiry task must not drop a replacement take.")
+            }
+            timedStore.clear()
         }
     }
 }

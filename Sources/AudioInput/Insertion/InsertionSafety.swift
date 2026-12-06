@@ -379,17 +379,22 @@ enum InsertionSafety {
         (text as NSString).length
     }
 
+    static func isValidRange(_ range: NSRange, utf16Count: Int) -> Bool {
+        range.location >= 0 && range.length >= 0 && range.location <= utf16Count
+            && range.length <= utf16Count - range.location
+    }
+
     /// Accessibility selected-text ranges use UTF-16 units, not Swift characters.
     static func applyingInsertion(to value: String, selection: NSRange, inserted: String) -> (value: String, range: NSRange)? {
         let ns = value as NSString
-        guard selection.location >= 0, NSMaxRange(selection) <= ns.length else { return nil }
+        guard isValidRange(selection, utf16Count: ns.length) else { return nil }
         let updated = ns.replacingCharacters(in: selection, with: inserted)
         return (updated, NSRange(location: selection.location, length: utf16Length(inserted)))
     }
 
     static func text(in value: String, range: NSRange) -> String? {
         let ns = value as NSString
-        guard range.location >= 0, NSMaxRange(range) <= ns.length else { return nil }
+        guard isValidRange(range, utf16Count: ns.length) else { return nil }
         return ns.substring(with: range)
     }
 
@@ -437,6 +442,21 @@ enum InsertionSafety {
                    "An out-of-bounds selection should be rejected.")
         try expect(text(in: "🎉", range: NSRange(location: 1, length: 2)) == nil, true,
                    "A mid-scalar UTF-16 range should be rejected when it exceeds the string.")
+        for invalid in [
+            NSRange(location: 1, length: -1),
+            NSRange(location: 0, length: -2),
+            NSRange(location: -1, length: 1),
+            NSRange(location: Int.max, length: 1),
+            NSRange(location: 1, length: Int.max),
+            NSRange(location: Int.max - 1, length: 2),
+        ] {
+            try expect(applyingInsertion(to: "abcd", selection: invalid, inserted: "x") == nil, true,
+                       "Negative or overflowing selection range must be rejected.")
+            try expect(text(in: "abcd", range: invalid) == nil, true,
+                       "Negative or overflowing readback range must be rejected.")
+            try expect(canReplace(original: "a", in: "abcd", range: invalid), false,
+                       "Negative or overflowing range must not authorize a replacement.")
+        }
 
         try await checkReplacementSequence()
         try await checkAxNoOpPasteFallback()
@@ -826,6 +846,41 @@ enum InsertionSafety {
         try expect(field.operations.filter { $0 == "paste" }.count, 0,
                    "An unreadable confirmation must not start a directed paste.")
         try expect(unreadable.didReplace, false, "An unconfirmed write must not be reported as success.")
+
+        // End-to-end placeholder-reset confirmation followed by AX-no-op directed-paste replacement.
+        time = 0
+        let firstDictation = "测试测试测试。"
+        let insertedConclusion = await InsertionConfirmation.confirm(
+            inserted: firstDictation,
+            valueBefore: "问问 Gemini\n",
+            selection: NSRange(location: 9, length: 0),
+            allowPlaceholderReset: true,
+            deadline: 0.8, interval: 0.07, clipboardHold: 0.2,
+            now: { time }, sleep: { time += $0 },
+            sample: {
+                InsertionConfirmation.Sample(
+                    sameTarget: true, value: firstDictation,
+                    selection: NSRange(location: 7, length: 0)
+                )
+            }
+        )
+        guard case .confirmed(let confirmedRange) = insertedConclusion else {
+            throw AudioInputError("Placeholder-reset insertion did not produce a confirmed range.")
+        }
+        field.reset(value: firstDictation, selection: NSRange(location: 7, length: 0))
+        field.writeIsNoOp = true
+        time = 0
+        let refined = await replace(
+            original: firstDictation, replacement: "测试、测试、测试。", range: confirmedRange,
+            target: field.target(usePaste: true), deadline: 0.21, interval: 0.07,
+            now: { time }, sleep: { time += $0 }
+        )
+        try expect(refined.outcome, .replacedByPaste,
+                   "Refining text confirmed via placeholder reset should succeed through directed paste.")
+        try expect(field.value, "测试、测试、测试。",
+                   "Refined text did not replace the placeholder-reset dictation.")
+        try expect(field.selection, NSRange(location: 9, length: 0),
+                   "Caret did not collapse to the end of the refined replacement.")
     }
 }
 

@@ -10,6 +10,7 @@ enum InsertionConfirmation {
     struct Sample: Equatable {
         var sameTarget: Bool
         var value: String?
+        var selection: NSRange? = nil
         var cancelled: Bool = false
     }
 
@@ -30,7 +31,8 @@ enum InsertionConfirmation {
     }
 
     static func observe(
-        inserted: String, valueBefore: String?, selection: NSRange?, sample: Sample
+        inserted: String, valueBefore: String?, selection: NSRange?, sample: Sample,
+        allowPlaceholderReset: Bool = false
     ) -> Observation {
         if sample.cancelled { return .cancelled }
         if !sample.sameTarget { return .focusChanged }
@@ -47,6 +49,16 @@ enum InsertionConfirmation {
             return .confirmed(expected.range)
         }
         if value == valueBefore { return .unchanged }
+        // Rich-text editors (such as Quill's CSS ::before placeholder) can expose
+        // placeholder text in AXValue with a collapsed caret after it, then drop the
+        // placeholder on first paste so the field holds only `inserted` from 0.
+        if allowPlaceholderReset, !inserted.isEmpty, selection.length == 0, selection.location > 0,
+           value == inserted {
+            let insertedLength = InsertionSafety.utf16Length(inserted)
+            if sample.selection == NSRange(location: insertedLength, length: 0) {
+                return .confirmed(NSRange(location: 0, length: insertedLength))
+            }
+        }
         return .diverged
     }
 
@@ -71,6 +83,7 @@ enum InsertionConfirmation {
         inserted: String,
         valueBefore: String?,
         selection: NSRange?,
+        allowPlaceholderReset: Bool = false,
         deadline: TimeInterval = deadline,
         interval: TimeInterval = interval,
         clipboardHold: TimeInterval = clipboardHold,
@@ -106,7 +119,8 @@ enum InsertionConfirmation {
                 return .cancelled
             }
             let observation = observe(
-                inserted: inserted, valueBefore: valueBefore, selection: selection, sample: sample()
+                inserted: inserted, valueBefore: valueBefore, selection: selection,
+                sample: sample(), allowPlaceholderReset: allowPlaceholderReset
             )
             observations.append(observation)
             switch observation {
@@ -331,5 +345,119 @@ enum InsertionConfirmation {
         try expect(duplicateAfterMatch, .unverified(.valueDiverged),
                    "A duplicate arriving during clipboard hold must invalidate the early match.")
         try expect(released, 1, "A rejected duplicate should release the clipboard once.")
+
+        // Empty rich-text placeholder (e.g. Quill ::before) drops on first paste so text lands at 0.
+        let placeholder = "问问 Gemini\n"
+        let placeholderCaret = NSRange(location: 9, length: 0)
+        let dictation = "测试测试测试。"
+        let dictationRange = NSRange(location: 0, length: 7)
+        let dictationEnd = NSRange(location: 7, length: 0)
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+                sample: Sample(sameTarget: true, value: dictation, selection: dictationEnd),
+                allowPlaceholderReset: true
+            ),
+            .confirmed(dictationRange),
+            "First paste replacing a leading AX placeholder should confirm at range 0 when value and end caret match."
+        )
+        try expect(
+            observe(
+                inserted: "你好🎉", valueBefore: placeholder, selection: placeholderCaret,
+                sample: Sample(sameTarget: true, value: "你好🎉", selection: NSRange(location: 4, length: 0)),
+                allowPlaceholderReset: true
+            ),
+            .confirmed(NSRange(location: 0, length: 4)),
+            "Placeholder-reset confirmation must use UTF-16 range lengths for emoji."
+        )
+        // Safety boundaries for placeholder-reset confirmation.
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+                sample: Sample(sameTarget: true, value: dictation, selection: dictationEnd),
+                allowPlaceholderReset: false
+            ),
+            .diverged,
+            "Replacement path must not allow whole-field placeholder reset."
+        )
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+                sample: Sample(sameTarget: true, value: dictation, selection: nil),
+                allowPlaceholderReset: true
+            ),
+            .diverged,
+            "Placeholder-reset confirmation must require a readable matching end caret."
+        )
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+                sample: Sample(sameTarget: true, value: dictation, selection: NSRange(location: 6, length: 0)),
+                allowPlaceholderReset: true
+            ),
+            .diverged,
+            "Placeholder-reset confirmation must reject a mismatched post-paste caret."
+        )
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+                sample: Sample(sameTarget: true, value: dictation + dictation, selection: NSRange(location: 14, length: 0)),
+                allowPlaceholderReset: true
+            ),
+            .diverged,
+            "Duplicated paste into a placeholder field must stay diverged."
+        )
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: dictation, selection: dictationEnd,
+                sample: Sample(sameTarget: true, value: dictation, selection: dictationEnd),
+                allowPlaceholderReset: true
+            ),
+            .unchanged,
+            "An unchanged field that already matched the transcript must not confirm via placeholder reset."
+        )
+        try expect(
+            observe(
+                inserted: dictation, valueBefore: placeholder, selection: NSRange(location: 2, length: 2),
+                sample: Sample(sameTarget: true, value: dictation, selection: dictationEnd),
+                allowPlaceholderReset: true
+            ),
+            .diverged,
+            "Non-collapsed selection must not confirm via placeholder reset."
+        )
+
+        released = 0
+        time = 0
+        let placeholderConfirmed = await confirm(
+            inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+            allowPlaceholderReset: true, deadline: 0.8, interval: 0.07, clipboardHold: 0.2,
+            now: { time }, sleep: { time += $0 },
+            sample: {
+                time < 0.07
+                    ? Sample(sameTarget: true, value: placeholder, selection: placeholderCaret)
+                    : Sample(sameTarget: true, value: dictation, selection: dictationEnd)
+            },
+            afterClipboardHold: { released += 1 }
+        )
+        try expect(placeholderConfirmed, .confirmed(dictationRange),
+                   "Delayed readback after placeholder reset should confirm at range 0.")
+        try expect(released, 1, "Placeholder-reset confirmation should release the clipboard once.")
+
+        released = 0
+        time = 0
+        let placeholderDuplicate = await confirm(
+            inserted: dictation, valueBefore: placeholder, selection: placeholderCaret,
+            allowPlaceholderReset: true, deadline: 0.28, interval: 0.07, clipboardHold: 0.2,
+            now: { time }, sleep: { time += $0 },
+            sample: {
+                time < 0.07
+                    ? Sample(sameTarget: true, value: dictation, selection: dictationEnd)
+                    : Sample(sameTarget: true, value: dictation + dictation, selection: NSRange(location: 14, length: 0))
+            },
+            afterClipboardHold: { released += 1 }
+        )
+        try expect(placeholderDuplicate, .unverified(.valueDiverged),
+                   "A duplicate arriving during clipboard hold must invalidate an early placeholder-reset match.")
+        try expect(released, 1, "A rejected placeholder-reset duplicate should release the clipboard once.")
     }
 }

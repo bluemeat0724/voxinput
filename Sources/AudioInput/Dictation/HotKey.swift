@@ -14,7 +14,9 @@ final class HotKey {
     private var commandSide: CommandGesture.Side?
     private var commandGesture = CommandGesture()
     private var holdDelay: Task<Void, Never>?
+    private var holdGeneration: UInt64 = 0
     private var commandRecording = false
+    private let sleep: (Duration) async throws -> Void
     var holdCommand = false
     var commandAllowed: () -> Bool = { true }
     private(set) var name = ""
@@ -75,6 +77,7 @@ final class HotKey {
         self.changed = changed
         self.cancel = cancel
         self.interruptRecording = interruptRecording
+        self.sleep = { try await Task.sleep(for: $0) }
         let types = [kEventHotKeyPressed, kEventHotKeyReleased].map {
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
         }
@@ -84,6 +87,19 @@ final class HotKey {
             return MainActor.assumeIsolated { hotKey.handle(event) }
         }, types.count, types, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard status == noErr else { throw AudioInputError("无法初始化全局快捷键（\(status)）。") }
+    }
+
+    private init(testingSide: CommandGesture.Side, holdCommand: Bool,
+                 changed: @escaping (Bool) -> Void,
+                 interruptRecording: @escaping () -> Void,
+                 sleep: @escaping (Duration) async throws -> Void) {
+        self.changed = changed
+        self.cancel = {}
+        self.interruptRecording = interruptRecording
+        self.sleep = sleep
+        self.commandSide = testingSide
+        self.holdCommand = holdCommand
+        self.name = testingSide.rawValue
     }
 
     func setShortcut(_ shortcut: String, requestPermission: Bool = false) throws {
@@ -206,17 +222,24 @@ final class HotKey {
             if let commandTap { CGEvent.tapEnable(tap: commandTap, enable: true) }
             return
         }
-        guard type == .flagsChanged, let side = commandSide, commandAllowed() else {
+        guard type == .flagsChanged else {
+            interruptCommandGesture()
+            return
+        }
+        let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+        handleCommandFlagsChanged(keyCode: keyCode, flags: flags)
+    }
+
+    private func handleCommandFlagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
+        guard let side = commandSide, commandAllowed() else {
             interruptCommandGesture()
             return
         }
         let previous = commandGesture.pending
-        let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-        let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
         let released = commandGesture.flagsChanged(keyCode: keyCode, flags: flags)
         if released == side {
-            holdDelay?.cancel()
-            holdDelay = nil
+            cancelHoldDelay()
             if commandRecording {
                 commandRecording = false
                 changed(false)
@@ -228,20 +251,31 @@ final class HotKey {
             interruptCommandGesture()
         } else if previous != side && commandGesture.pending == side && holdCommand {
             // Let ordinary Command combinations pass before opening the microphone.
+            cancelHoldDelay()
+            let generation = holdGeneration
+            let sleep = self.sleep
             holdDelay = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(200)) }
+                do { try await sleep(.milliseconds(200)) }
                 catch { return }
-                guard let self, self.commandAllowed() else { return }
+                guard let self, !Task.isCancelled, self.holdGeneration == generation,
+                      self.holdCommand, self.commandSide == side, self.commandGesture.pending == side,
+                      self.commandAllowed() else { return }
+                self.holdDelay = nil
                 self.commandRecording = true
                 self.changed(true)
             }
         }
     }
 
-    func resetCommandGesture() {
-        commandGesture.reset()
+    private func cancelHoldDelay() {
+        holdGeneration &+= 1
         holdDelay?.cancel()
         holdDelay = nil
+    }
+
+    func resetCommandGesture() {
+        commandGesture.reset()
+        cancelHoldDelay()
         commandRecording = false
     }
 
@@ -258,5 +292,90 @@ final class HotKey {
         commandSource = nil
         commandTap = nil
         commandSide = nil
+    }
+
+    static func selfCheck() async throws {
+        let leftDown = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.command.rawValue | 0x08)
+        let leftKey = CommandGesture.Side.left.keyCode
+
+        // 1. Threshold release race: sleep returns normally right as the key is released.
+        do {
+            var events: [Bool] = []
+            let (sleeps, yieldSleep) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            let hotKey = HotKey(testingSide: .left, holdCommand: true, changed: { events.append($0) },
+                                interruptRecording: {}, sleep: { _ in
+                await withCheckedContinuation { yieldSleep.yield($0) }
+            })
+            var sleepIterator = sleeps.makeAsyncIterator()
+            hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: leftDown)
+            guard let pendingTask = hotKey.holdDelay, let wakeup = await sleepIterator.next() else {
+                throw AudioInputError("HotKey hold-delay task did not start.")
+            }
+            wakeup.resume()
+            hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: [])
+            await pendingTask.value
+            guard events.isEmpty, !hotKey.commandRecording else {
+                throw AudioInputError("Released Command hold-delay task must not start recording.")
+            }
+        }
+
+        // 2. Interruption race: sleep returns normally right as another event interrupts the hold.
+        do {
+            var events: [Bool] = []
+            var interrupted = 0
+            let (sleeps, yieldSleep) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            let hotKey = HotKey(testingSide: .left, holdCommand: true, changed: { events.append($0) },
+                                interruptRecording: { interrupted += 1 }, sleep: { _ in
+                await withCheckedContinuation { yieldSleep.yield($0) }
+            })
+            var sleepIterator = sleeps.makeAsyncIterator()
+            hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: leftDown)
+            guard let pendingTask = hotKey.holdDelay, let wakeup = await sleepIterator.next() else {
+                throw AudioInputError("HotKey hold-delay task did not start for interruption check.")
+            }
+            wakeup.resume()
+            hotKey.interruptCommandGesture()
+            await pendingTask.value
+            guard events.isEmpty, interrupted == 0, !hotKey.commandRecording else {
+                throw AudioInputError("Interrupted Command hold-delay task must not start recording.")
+            }
+        }
+
+        // 3. Mode switched off before sleep returns, and normal hold start/stop.
+        do {
+            var events: [Bool] = []
+            let (sleeps, yieldSleep) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            let hotKey = HotKey(testingSide: .left, holdCommand: true, changed: { events.append($0) },
+                                interruptRecording: {}, sleep: { _ in
+                await withCheckedContinuation { yieldSleep.yield($0) }
+            })
+            var sleepIterator = sleeps.makeAsyncIterator()
+            hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: leftDown)
+            guard let disabledTask = hotKey.holdDelay, let firstWakeup = await sleepIterator.next() else {
+                throw AudioInputError("HotKey hold-delay task did not start for mode check.")
+            }
+            hotKey.holdCommand = false
+            firstWakeup.resume()
+            await disabledTask.value
+            guard events.isEmpty, !hotKey.commandRecording else {
+                throw AudioInputError("Hold-delay task must not start recording after hold mode is disabled.")
+            }
+            hotKey.resetCommandGesture()
+
+            hotKey.holdCommand = true
+            hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: leftDown)
+            guard let activeTask = hotKey.holdDelay, let secondWakeup = await sleepIterator.next() else {
+                throw AudioInputError("HotKey hold-delay task did not start for active hold check.")
+            }
+            secondWakeup.resume()
+            await activeTask.value
+            guard events == [true], hotKey.commandRecording else {
+                throw AudioInputError("Active Command hold did not start recording.")
+            }
+            hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: [])
+            guard events == [true, false], !hotKey.commandRecording else {
+                throw AudioInputError("Releasing an active Command hold did not stop recording.")
+            }
+        }
     }
 }
