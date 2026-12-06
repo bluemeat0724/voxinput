@@ -31,8 +31,11 @@ struct QwenRecognizer {
               ["/api/v1", "/api/v1/", "/compatible-mode/v1", "/compatible-mode/v1/"].contains(base.percentEncodedPath) else {
             throw AudioInputError("请输入以 /api/v1 或 /compatible-mode/v1 结尾的 HTTPS Base URL。")
         }
-        guard (source == .plan) == (host.lowercased() == Configuration.Source.planHost) else {
-            throw AudioInputError("Base URL 与所选计费方式不匹配。请使用该计费方式的千问端点。")
+        if let port = base.port, port != 443 {
+            throw AudioInputError("请使用官方千问 HTTPS 端点（443 端口）。")
+        }
+        guard Configuration.Source.isOfficialQwenHost(host, isPlan: source == .plan) else {
+            throw AudioInputError("Base URL 与所选计费方式不匹配。请使用该计费方式的官方千问端点。")
         }
         base.path = "/api/v1/services/aigc/multimodal-generation/generation"
         guard let endpoint = base.url else { throw AudioInputError("Base URL 无效。") }
@@ -44,10 +47,7 @@ struct QwenRecognizer {
         self.key = key
         self.model = model
         self.endpoint = endpoint
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 15
-        self.session = session ?? URLSession(configuration: configuration)
+        self.session = session ?? .cloud15s
     }
 
     func recognize(_ samples: [Float]) async throws -> String {
@@ -69,9 +69,13 @@ struct QwenRecognizer {
         request.setValue("disable", forHTTPHeaderField: "X-DashScope-SSE")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let data: Data
-        let response: URLResponse
+        let http: HTTPURLResponse
         do {
-            (data, response) = try await session.data(for: request, delegate: NoRedirect())
+            (data, http) = try await session.boundedBytes(
+                for: request, limit: 128 * 1024,
+                oversizedMessage: "千问转写响应超过大小上限。",
+                invalidResponseMessage: "Qwen did not return an HTTP response."
+            )
         } catch let error as URLError {
             try Task.checkCancellation()
             switch error.code {
@@ -81,9 +85,7 @@ struct QwenRecognizer {
             default: throw AudioInputError("无法连接千问（\(error.code.rawValue)）。请检查网络和 Base URL。")
             }
         }
-        guard let http = response as? HTTPURLResponse else {
-            throw AudioInputError("Qwen did not return an HTTP response.")
-        }
+        try Task.checkCancellation()
         let result = try? JSONDecoder().decode(Response.self, from: data)
         let requestID = result?.request_id ?? http.value(forHTTPHeaderField: "x-request-id")
         let context = if let requestID, !requestID.contains(key),
@@ -110,10 +112,56 @@ struct QwenRecognizer {
     }
 }
 
-final class NoRedirect: NSObject, URLSessionTaskDelegate {
+final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = NoRedirect()
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+extension URLSession {
+    static let cloud15s = makeStatelessCloudSession(requestTimeout: 15, resourceTimeout: 15)
+    static let cloud30s = makeStatelessCloudSession(requestTimeout: 30, resourceTimeout: 30)
+    static let cloud60s120s = makeStatelessCloudSession(requestTimeout: 60, resourceTimeout: 120)
+
+    private static func makeStatelessCloudSession(requestTimeout: TimeInterval,
+                                                  resourceTimeout: TimeInterval) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }
+
+    func boundedBytes(for request: URLRequest, limit: Int,
+                      oversizedMessage: String,
+                      invalidResponseMessage: String,
+                      validateStatus: ((HTTPURLResponse) throws -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
+        let (bytes, response) = try await bytes(for: request, delegate: NoRedirect.shared)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else {
+            throw AudioInputError(invalidResponseMessage)
+        }
+        try validateStatus?(http)
+        guard response.expectedContentLength <= limit else {
+            throw AudioInputError(oversizedMessage)
+        }
+        var collected = Data()
+        if response.expectedContentLength > 0 {
+            collected.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in bytes {
+            guard collected.count < limit else {
+                throw AudioInputError(oversizedMessage)
+            }
+            collected.append(byte)
+        }
+        return (collected, http)
     }
 }

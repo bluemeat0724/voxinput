@@ -56,9 +56,15 @@ extension CorrectionClient {
             throw AudioInputError("Deleting the final entry must save an empty dictionary.")
         }
         try Data("corrupt".utf8).write(to: dictionaryFile)
-        guard (try? DictionaryEntry.load(from: dictionaryFile)) == nil else {
+        do {
+            _ = try DictionaryEntry.load(from: dictionaryFile)
             throw AudioInputError("A damaged dictionary must fail to load.")
-        }
+        } catch let error as AudioInputError where error.message.contains("无法读取词典") {}
+        try Data(repeating: UInt8(ascii: " "), count: 8 * 1024 + 1).write(to: dictionaryFile)
+        do {
+            _ = try DictionaryEntry.load(from: dictionaryFile)
+            throw AudioInputError("An oversized dictionary must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("超过 8 KiB") {}
 
         let memoryFile = directory.appendingPathComponent("correction-memory.txt")
         guard try CorrectionMemory.load(from: memoryFile).isEmpty else {
@@ -80,9 +86,15 @@ extension CorrectionClient {
             throw AudioInputError("Oversized Memory must preserve the saved content.")
         }
         try Data([0xff]).write(to: memoryFile)
-        guard (try? CorrectionMemory.load(from: memoryFile)) == nil else {
+        do {
+            _ = try CorrectionMemory.load(from: memoryFile)
             throw AudioInputError("Damaged Memory must fail to load.")
-        }
+        } catch let error as AudioInputError where error.message.contains("超过 8 KiB 或不是 UTF-8") {}
+        try Data(repeating: UInt8(ascii: "a"), count: CorrectionMemory.limit + 1).write(to: memoryFile)
+        do {
+            _ = try CorrectionMemory.load(from: memoryFile)
+            throw AudioInputError("Oversized Memory must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("超过 8 KiB 或不是 UTF-8") {}
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CorrectionFixture.self]
@@ -111,9 +123,25 @@ extension CorrectionClient {
         }
         _ = try CorrectionProvider.save(upgraded, to: legacyFile)
         guard try JSONDecoder().decode([CorrectionProvider].self, from: Data(contentsOf: legacyFile)) == [deepSeek, archived],
-              (try? CorrectionProvider.Preset.decode(Data("deepSeek: {id: missing}".utf8))) == nil else {
-            throw AudioInputError("Saving must preserve archived gateways and reject invalid YAML presets.")
+              (try? CorrectionProvider.Preset.decode(Data(#"{"deepSeek":{"id":"missing"}}"#.utf8))) == nil else {
+            throw AudioInputError("Saving must preserve archived gateways and reject invalid JSON presets.")
         }
+        do {
+            _ = try CorrectionProvider.Preset.load(from: nil)
+            throw AudioInputError("A missing preset bundle must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("缺少纠错模型预设") {}
+        let invalidPresetFile = directory.appendingPathComponent("invalid-presets.json")
+        try Data(#"{"deepSeek":{"id":"deepseek-flash","name":"DeepSeek","thinking":"thinkingDisabled"}}"#.utf8)
+            .write(to: invalidPresetFile)
+        do {
+            _ = try CorrectionProvider.Preset.load(from: invalidPresetFile)
+            throw AudioInputError("An incomplete preset file must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("纠错模型预设无效") {}
+        try Data("{not-json".utf8).write(to: invalidPresetFile)
+        do {
+            _ = try CorrectionProvider.Preset.load(from: invalidPresetFile)
+            throw AudioInputError("A malformed preset file must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("无法加载纠错模型预设") {}
 
         for (scenario, entries, note) in [("dictionary", dictionary, nil), ("memory", [], memory),
                                           ("combined", dictionary, memory), ("empty-memory", [], " \n")] {
@@ -139,6 +167,76 @@ extension CorrectionClient {
         mismatched = gemini
         mismatched.baseURL = "https://generativelanguage.googleapis.com.example.invalid/v1beta"
         guard (try? mismatched.validated()) == nil else { throw AudioInputError("Gemini accepted an unofficial host.") }
+        for badHost in [
+            "https://.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            "https://ws..maas.aliyuncs.com/compatible-mode/v1",
+            "https://-bad.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            "https://maas.qianwenaiapi.com:8443/compatible-mode/v1",
+        ] {
+            mismatched = pay
+            mismatched.baseURL = badHost
+            guard (try? mismatched.validated()) == nil else {
+                throw AudioInputError("Pay-as-you-go correction accepted an invalid workspace host or port: \(badHost)")
+            }
+        }
+        let boundaryFile = directory.appendingPathComponent("boundary-providers.json")
+        var exactProvider = deepSeek
+        exactProvider.key = "k"
+        let basePayloadSize = try JSONEncoder().encode([exactProvider]).count
+        exactProvider.key = String(repeating: "k", count: CorrectionProvider.fileLimit - basePayloadSize + 1)
+        guard try JSONEncoder().encode([exactProvider]).count == CorrectionProvider.fileLimit else {
+            throw AudioInputError("Correction provider boundary fixture did not match the exact byte limit.")
+        }
+        let savedExact = try CorrectionProvider.save([exactProvider], to: boundaryFile)
+        guard try CorrectionProvider.load(from: boundaryFile) == savedExact else {
+            throw AudioInputError("A correction provider catalog at the exact size limit should save and reload.")
+        }
+        var tooLargeProvider = exactProvider
+        tooLargeProvider.key += "x"
+        do {
+            _ = try CorrectionProvider.save([tooLargeProvider], to: boundaryFile)
+            throw AudioInputError("An oversized correction provider catalog must be rejected before writing.")
+        } catch let error as AudioInputError where error.message.contains("超过大小上限") {}
+        guard try CorrectionProvider.load(from: boundaryFile) == savedExact else {
+            throw AudioInputError("Rejecting an oversized provider save must preserve the previous file.")
+        }
+
+        let archivedOverflowFile = directory.appendingPathComponent("archived-overflow-providers.json")
+        var largeArchived = archived
+        largeArchived.key = String(repeating: "a", count: CorrectionProvider.fileLimit - 1024)
+        try Configuration.saveProfile([deepSeek, largeArchived], at: archivedOverflowFile)
+        var pushingProvider = deepSeek
+        pushingProvider.key = String(repeating: "k", count: 2048)
+        do {
+            _ = try CorrectionProvider.save([pushingProvider], to: archivedOverflowFile)
+            throw AudioInputError("Oversized provider save including archived entries must be rejected.")
+        } catch let error as AudioInputError where error.message.contains("超过大小上限") {}
+        guard try CorrectionProvider.load(from: archivedOverflowFile) == [deepSeek],
+              try JSONDecoder().decode([CorrectionProvider].self, from: Data(contentsOf: archivedOverflowFile))
+                == [deepSeek, largeArchived] else {
+            throw AudioInputError("Rejecting an archived-overflow save must preserve both active and archived entries.")
+        }
+
+        let oversizedProviders = directory.appendingPathComponent("oversized-providers.json")
+        let oversizedBytes = Data(repeating: UInt8(ascii: " "), count: CorrectionProvider.fileLimit + 1)
+        try oversizedBytes.write(to: oversizedProviders)
+        do {
+            _ = try CorrectionProvider.load(from: oversizedProviders)
+            throw AudioInputError("An oversized provider config must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("超过大小上限")
+            && error.message.contains(oversizedProviders.lastPathComponent) {}
+        do {
+            _ = try CorrectionProvider.save([deepSeek], to: oversizedProviders)
+            throw AudioInputError("Saving over an unreadably oversized provider file must fail without discarding it.")
+        } catch let error as AudioInputError where error.message.contains("超过大小上限") {}
+        guard try Data(contentsOf: oversizedProviders) == oversizedBytes else {
+            throw AudioInputError("Failed save over an oversized provider file must leave it untouched.")
+        }
+        try files.removeItem(at: oversizedProviders)
+        _ = try CorrectionProvider.save([deepSeek], to: oversizedProviders)
+        guard try CorrectionProvider.load(from: oversizedProviders) == [deepSeek] else {
+            throw AudioInputError("Removing an oversized provider file should allow saving and reloading again.")
+        }
 
         for (model, reason) in [("malformed", "完整"), ("truncated", "完整"), ("quota", "额度"),
                                 ("oversized", "上限"), ("reasoning-content", "启用了思考"), ("reasoning-tokens", "启用了思考")] {
@@ -284,7 +382,10 @@ private final class CorrectionFixture: URLProtocol, @unchecked Sendable {
         let data = scenario == "oversized" ? Data(repeating: 32, count: CorrectionClient.responseLimit + 1)
             : (try? JSONSerialization.data(withJSONObject: responseBody)) ?? Data()
         guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: scenario == "quota" ? 429 : 200,
-                                             httpVersion: "HTTP/1.1", headerFields: nil) else { return }
+                                             httpVersion: "HTTP/1.1", headerFields: nil) else {
+            failFixture()
+            return
+        }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)

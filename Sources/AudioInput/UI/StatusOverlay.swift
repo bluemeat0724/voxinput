@@ -160,28 +160,45 @@ final class StatusOverlay: NSObject {
     static let centerXKey = "overlayRelativeX"
     static let centerYKey = "overlayRelativeY"
 
-    var onClose: (() -> Void)?
-    var onCopy: (() -> Void)?
-
     private let preferences: UserDefaults
+    private let workspaceNotifications: NotificationCenter
+    private let reduceTransparency: () -> Bool
+    private let reduceMotion: () -> Bool
     private var panel: StatusOverlayPanel?
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
     private let durationLabel = NSTextField(labelWithString: "")
     private let icon = NSImageView()
-    private let closeButton = NSButton()
-    private let copyButton = NSButton(title: "复制", target: nil, action: nil)
     private let spinner = NSProgressIndicator()
     private let stack = NSStackView()
     private let header = NSStackView()
-    private let actions = NSStackView()
-    private var effect: NSVisualEffectView?
+    private let effect = NSVisualEffectView()
     private var chrome: OverlayChromeView?
+    private var currentKind: FeedbackKind = .hidden
     private var observingScreens = false
 
-    init(preferences: UserDefaults) {
+    init(
+        preferences: UserDefaults,
+        workspaceNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        reduceTransparency: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency },
+        reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    ) {
         self.preferences = preferences
+        self.workspaceNotifications = workspaceNotifications
+        self.reduceTransparency = reduceTransparency
+        self.reduceMotion = reduceMotion
         super.init()
+        workspaceNotifications.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        workspaceNotifications.removeObserver(self)
     }
 
     func show(_ snapshot: FeedbackSnapshot, on screen: NSScreen?) {
@@ -191,52 +208,55 @@ final class StatusOverlay: NSObject {
         }
         let panel = installedPanel()
         apply(snapshot)
-        applyBackgroundTransparency()
         reposition(preferred: screen)
         panel.ignoresMouseEvents = false
         panel.orderFrontRegardless()
     }
 
     func hide() {
+        currentKind = .hidden
         spinner.stopAnimation(nil)
         panel?.orderOut(nil)
     }
 
-    func updateElapsed(_ text: String?) {
+    func updateElapsed(_ text: String?, accessibilityLabel: String, on screen: NSScreen?) {
         durationLabel.stringValue = text ?? ""
         durationLabel.isHidden = text == nil || text?.isEmpty == true
-        stack.layoutSubtreeIfNeeded()
-        if let panel, panel.isVisible {
-            reposition(preferred: panel.screen)
+        panel?.contentView?.setAccessibilityLabel(accessibilityLabel)
+        if let panel {
+            stack.layoutSubtreeIfNeeded()
+            if panel.isVisible {
+                reposition(preferred: screen ?? panel.screen)
+            }
         }
     }
 
     private func apply(_ snapshot: FeedbackSnapshot) {
+        currentKind = snapshot.kind
         titleLabel.stringValue = snapshot.cardTitle
         detailLabel.stringValue = snapshot.cardDetail ?? ""
         detailLabel.isHidden = snapshot.cardDetail == nil
         icon.image = NSImage(systemSymbolName: snapshot.symbolName, accessibilityDescription: snapshot.cardTitle)
-        closeButton.isHidden = true
-        copyButton.isHidden = true
-        actions.isHidden = true
         let elapsed = snapshot.elapsedText
         durationLabel.stringValue = elapsed ?? ""
         durationLabel.isHidden = elapsed == nil
-        let spin = StatusOverlayLayout.showsIndeterminateProgress(
-            snapshot.kind, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        )
-        spinner.isHidden = !spin
-        if spin { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        applySpinner(for: snapshot.kind)
+        applyBackgroundTransparency()
         panel?.contentView?.setAccessibilityLabel(snapshot.accessibilityLabel)
         panel?.contentView?.setAccessibilityRole(.group)
-        closeButton.setAccessibilityLabel("关闭提示")
-        copyButton.setAccessibilityLabel("复制补充识别结果")
-        stack.layoutSubtreeIfNeeded()
+        if panel != nil {
+            stack.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func applySpinner(for kind: FeedbackKind) {
+        let spin = StatusOverlayLayout.showsIndeterminateProgress(kind, reduceMotion: reduceMotion())
+        spinner.isHidden = !spin
+        if spin { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     }
 
     private func applyBackgroundTransparency() {
-        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        effect?.alphaValue = StatusOverlayLayout.backgroundAlpha(reduceTransparency: reduce)
+        effect.alphaValue = StatusOverlayLayout.backgroundAlpha(reduceTransparency: reduceTransparency())
     }
 
     private func reposition(preferred: NSScreen?) {
@@ -302,7 +322,6 @@ final class StatusOverlay: NSObject {
         }
         self.chrome = chrome
 
-        let effect = NSVisualEffectView()
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow
         effect.state = .active
@@ -310,7 +329,6 @@ final class StatusOverlay: NSObject {
         effect.layer?.cornerRadius = 16
         effect.layer?.masksToBounds = true
         effect.translatesAutoresizingMaskIntoConstraints = false
-        self.effect = effect
 
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         icon.contentTintColor = .labelColor
@@ -328,16 +346,6 @@ final class StatusOverlay: NSObject {
         durationLabel.textColor = .secondaryLabelColor
         durationLabel.setContentHuggingPriority(.required, for: .horizontal)
         durationLabel.setAccessibilityRole(.staticText)
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")
-        closeButton.bezelStyle = .inline
-        closeButton.isBordered = false
-        closeButton.target = self
-        closeButton.action = #selector(closeTapped)
-        closeButton.setButtonType(.momentaryChange)
-        copyButton.controlSize = .small
-        copyButton.bezelStyle = .rounded
-        copyButton.target = self
-        copyButton.action = #selector(copyTapped)
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
@@ -352,13 +360,6 @@ final class StatusOverlay: NSObject {
         header.addArrangedSubview(durationLabel)
         header.addArrangedSubview(spinner)
         header.addArrangedSubview(NSView())
-        header.addArrangedSubview(closeButton)
-
-        actions.orientation = .horizontal
-        actions.alignment = .centerY
-        actions.spacing = 8
-        actions.addArrangedSubview(NSView())
-        actions.addArrangedSubview(copyButton)
 
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -367,7 +368,6 @@ final class StatusOverlay: NSObject {
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 12)
         stack.addArrangedSubview(header)
         stack.addArrangedSubview(detailLabel)
-        stack.addArrangedSubview(actions)
         header.translatesAutoresizingMaskIntoConstraints = false
         stack.wantsLayer = true
         chrome.addSubview(effect)
@@ -382,8 +382,8 @@ final class StatusOverlay: NSObject {
             stack.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
             stack.topAnchor.constraint(equalTo: chrome.topAnchor),
             stack.bottomAnchor.constraint(equalTo: chrome.bottomAnchor),
-            header.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -26),
-            actions.widthAnchor.constraint(equalTo: header.widthAnchor),
+            header.widthAnchor.constraint(equalTo: stack.widthAnchor,
+                                          constant: -(stack.edgeInsets.left + stack.edgeInsets.right)),
             titleLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
             chrome.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
             chrome.widthAnchor.constraint(lessThanOrEqualToConstant: StatusOverlayLayout.cardWidth),
@@ -416,8 +416,59 @@ final class StatusOverlay: NSObject {
         reposition(preferred: panel.screen)
     }
 
-    @objc private func closeTapped() { onClose?() }
-    @objc private func copyTapped() { onCopy?() }
+    @objc private func accessibilityDisplayOptionsDidChange() {
+        guard currentKind != .hidden else { return }
+        applyBackgroundTransparency()
+        applySpinner(for: currentKind)
+    }
+
+    static func selfCheck() throws {
+        let suite = "local.audio-input.overlay-check.\(UUID())"
+        guard let preferences = UserDefaults(suiteName: suite) else {
+            throw AudioInputError("Could not open isolated overlay preferences.")
+        }
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let center = NotificationCenter()
+        var reduceTransparency = false
+        var reduceMotion = false
+        let overlay = StatusOverlay(
+            preferences: preferences,
+            workspaceNotifications: center,
+            reduceTransparency: { reduceTransparency },
+            reduceMotion: { reduceMotion }
+        )
+        let recording = FeedbackSnapshot(generation: 1, kind: .recording, recordingStartedAt: 0)
+        overlay.apply(recording)
+        guard abs(overlay.effect.alphaValue - StatusOverlayLayout.backgroundAlpha) < 0.001 else {
+            throw AudioInputError("Recording overlay should start with default background alpha.")
+        }
+        overlay.updateElapsed("00:05", accessibilityLabel: recording.accessibilityLabel, on: nil)
+        reduceTransparency = true
+        center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        guard abs(overlay.effect.alphaValue - StatusOverlayLayout.reducedTransparencyBackgroundAlpha) < 0.001 else {
+            throw AudioInputError("Recording overlay must update background alpha immediately when Reduce Transparency turns on.")
+        }
+        reduceTransparency = false
+        center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        guard abs(overlay.effect.alphaValue - StatusOverlayLayout.backgroundAlpha) < 0.001 else {
+            throw AudioInputError("Recording overlay must restore background alpha when Reduce Transparency turns off.")
+        }
+        overlay.apply(FeedbackSnapshot(generation: 1, kind: .recognizing(sourceTitle: "DeepSeek ASR", uploading: true)))
+        guard !overlay.spinner.isHidden else {
+            throw AudioInputError("In-progress overlay should show spinner when Reduce Motion is off.")
+        }
+        reduceMotion = true
+        center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        guard overlay.spinner.isHidden else {
+            throw AudioInputError("In-progress overlay must hide spinner immediately when Reduce Motion turns on.")
+        }
+        overlay.hide()
+        reduceTransparency = true
+        center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        guard abs(overlay.effect.alphaValue - StatusOverlayLayout.backgroundAlpha) < 0.001 else {
+            throw AudioInputError("Hidden overlay should ignore accessibility display option notifications.")
+        }
+    }
 }
 
 private final class StatusOverlayPanel: NSPanel {

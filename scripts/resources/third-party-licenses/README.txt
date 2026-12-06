@@ -9,7 +9,6 @@ VoxInput includes code from the following components:
 - simple-sentencepiece v0.7 (Apache-2.0): https://github.com/pkufool/simple-sentencepiece/tree/v0.7
 - utf8proc v2.12.0 (MIT and Unicode data terms): https://github.com/JuliaStrings/utf8proc/tree/v2.12.0
 - Kiss FFT (BSD-3-Clause): https://github.com/mborgerding/kissfft/tree/febd4caeed32e33ad8b2e0bb5ea77542c40f18ec
-- Yams 6.2.2 and its bundled LibYAML (MIT): https://github.com/jpsim/Yams/tree/6.2.2
 
 The sample audio is "你好," spoken and recorded by Luilui6666 for Lingua Libre,
 distributed under CC0 1.0 and converted to 16 kHz mono PCM.

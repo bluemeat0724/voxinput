@@ -13,14 +13,13 @@ final class FeedbackPresenter {
     private var snapshot = FeedbackSnapshot.hidden
     private var dismissTask: Task<Void, Never>?
     var onChange: ((FeedbackSnapshot) -> Void)?
+    var onElapsedTick: ((FeedbackSnapshot) -> Void)?
 
     private(set) var generation: UInt64 = 0
 
     init(preferences: UserDefaults) {
         overlay = StatusOverlay(preferences: preferences)
         glow = ScreenGlow(preferences: preferences)
-        overlay.onClose = { [weak self] in self?.dismissCurrent() }
-        overlay.onCopy = { [weak self] in self?.copyCurrent() }
     }
 
     var current: FeedbackSnapshot { snapshot }
@@ -48,7 +47,6 @@ final class FeedbackPresenter {
 
     func present(
         _ kind: FeedbackKind,
-        copyText: String? = nil,
         generation expected: UInt64? = nil,
         glow event: FeedbackGlowEvent? = nil
     ) {
@@ -57,9 +55,6 @@ final class FeedbackPresenter {
                                        nextGeneration: nextGeneration,
                                        currentGeneration: snapshot.generation) else { return }
         generation = max(generation, nextGeneration)
-        // Results stay in the menu; the overlay never offers a copy action.
-        let keptCopy: String? = nil
-        _ = copyText
         let startedAt: TimeInterval? = {
             guard kind == .recording else { return nil }
             if snapshot.kind == .recording { return snapshot.recordingStartedAt }
@@ -69,24 +64,18 @@ final class FeedbackPresenter {
             generation: nextGeneration,
             kind: kind,
             recordingStartedAt: startedAt,
-            copyText: keptCopy
+            copyText: nil
         )
+        let screen: NSScreen? = (kind != .hidden || event != nil) ? Self.targetScreen() : nil
         if kind == .hidden {
             overlay.hide()
         } else {
-            overlay.show(snapshot, on: Self.targetScreen())
+            overlay.show(snapshot, on: screen)
         }
         onChange?(snapshot)
         scheduleDismiss(for: snapshot)
         scheduleElapsedUpdates()
-        if let event { flash(event) }
-    }
-
-    func copyCurrent() {
-        guard snapshot.allowsCopy, let text = snapshot.copyText else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        _ = pasteboard.setString(text, forType: .string)
+        if let event { flash(event, on: screen) }
     }
 
     static func targetScreen() -> NSScreen? {
@@ -98,14 +87,9 @@ final class FeedbackPresenter {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
-    private func flash(_ event: FeedbackGlowEvent) {
+    private func flash(_ event: FeedbackGlowEvent, on screen: NSScreen?) {
         _ = event
-        glow.flash(on: Self.targetScreen())
-    }
-
-    private func kindAllowsPreviousCopy(_ kind: FeedbackKind) -> Bool {
-        _ = kind
-        return false
+        glow.flash(on: screen ?? Self.targetScreen())
     }
 
     private var elapsedTask: Task<Void, Never>?
@@ -114,7 +98,6 @@ final class FeedbackPresenter {
         elapsedTask?.cancel()
         elapsedTask = nil
         guard snapshot.kind == .recording, let start = snapshot.recordingStartedAt else { return }
-        overlay.updateElapsed(FeedbackState.formatElapsed(ProcessInfo.processInfo.systemUptime - start))
         let generation = snapshot.generation
         elapsedTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -123,9 +106,9 @@ final class FeedbackPresenter {
                 guard self.snapshot.generation == generation, self.snapshot.kind == .recording,
                       self.snapshot.recordingStartedAt == start else { return }
                 let text = FeedbackState.formatElapsed(ProcessInfo.processInfo.systemUptime - start)
-                self.overlay.updateElapsed(text)
-                self.overlay.show(self.snapshot, on: Self.targetScreen())
-                self.onChange?(self.snapshot)
+                self.overlay.updateElapsed(text, accessibilityLabel: self.snapshot.accessibilityLabel,
+                                           on: Self.targetScreen())
+                self.onElapsedTick?(self.snapshot)
             }
         }
     }
@@ -147,10 +130,6 @@ final class FeedbackPresenter {
             guard self.snapshot.generation == generation, self.snapshot.kind == kind else { return }
             self.hide()
         }
-    }
-
-    private func dismissCurrent() {
-        hide()
     }
 
     private static func screen(for app: NSRunningApplication) -> NSScreen? {

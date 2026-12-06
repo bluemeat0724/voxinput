@@ -73,18 +73,19 @@ AUDIO_INPUT_LOCAL_MODEL=qwen3-asr-0.6b-int8 \
 
 ## 写回回归检查
 
-普通听写和增强替换都使用 `InsertionConfirmation`。核对每条路径的写前选区、写后读回以及调用方对未确认结果的处理。使用现有的可注入焦点、读回和时钟夹具，覆盖延迟、取消、焦点变化及清理。只有原值、目标和本次选区仍匹配时，增强才可在 AX 写入报成功但原文未变后发起一次定向粘贴。 [写入确认](../Sources/AudioInput/Insertion/InsertionConfirmation.swift) · [替换安全自检](../Sources/AudioInput/Insertion/InsertionSafety.swift)
+普通听写和增强替换都使用 `InsertionConfirmation`。核对每条路径的写前选区、写后读回以及调用方对未确认结果的处理。使用现有的可注入焦点、读回和时钟夹具，覆盖延迟、取消、焦点变化及清理。只有原值、目标和本次选区仍匹配时，增强才可在 AX 写入报成功但原文未变后发起一次定向粘贴。 [写入确认](../Sources/AudioInput/Insertion/InsertionConfirmation.swift) · [替换安全自检](../Sources/AudioInput/Insertion/InsertionSafetySelfCheck.swift)
 
 修改确认逻辑时，单独核对以下输入。若现有自检未覆盖该场景，修复时加入对应夹具。
 
 | 用例 | 预期 |
 | --- | --- |
+| 前值为「你好世界」、光标在开头，插入「你好」后仍读回「你好世界」。 | 判为原文未变，拒绝授予替换凭据；若真实单次写入得到「你好你好世界」，则正常确认。 |
 | 选中「你好你好」并替换为「你好」。AX 报成功，字段和选区一直未变。 | 判为原文未变。通过安全检查后定向粘贴一次，只留下「你好」。 |
 | 在「世界」前插入「你好」，读回「你好你好世界！」。 | 将重复读回留在未确认状态，拒绝授予替换凭据。 |
 | 在同一位置插入一次「你好」，读回「你好世界！」。 | 首个预期范围内只有一份插入文本，尾部编辑可保留。 |
 | 第一次读回旧选区，随后读到本次选区。 | 等待选区确认，只写入一次。超时或取消时，仅在原目标、原内容和操作选区仍匹配时恢复先前选区。 |
 
-在真实编辑器的草稿中，保留听写位置前后文字，触发一次会改变结果的增强。检查新文字只出现一次、光标移到新文字末尾、前后文字完整。再测焦点变化、改字和取消后重试。旧任务的清理应保留用户的新选区、剪贴板内容及新任务状态。排查时查看 `Paste: path=menu` 或 `keyboard`、`selection-unconfirmed` 和 `confirmation`。 [取消与重试自检](../Sources/AudioInput/Enhancement/SupplementRecognition.swift)
+在真实编辑器的草稿中，保留听写位置前后文字，触发一次会改变结果的增强。检查新文字只出现一次、光标移到新文字末尾、前后文字完整。再测焦点变化、改字和取消后重试。旧任务的清理应保留用户的新选区、剪贴板内容及新任务状态。排查时查看 `Paste: path=menu` 或 `keyboard`、`selection-unconfirmed` 和 `confirmation`。 [取消与重试自检](../Sources/AudioInput/Enhancement/SupplementRecognitionSelfCheck.swift)
 
 ## 维护 Codex 探针
 

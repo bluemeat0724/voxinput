@@ -81,7 +81,6 @@ final class DictationController {
 
     func cancel(recordingOnly: Bool = false) {
         if recordingOnly && state != .recording { return }
-        let announce = state == .recording || state == .recognizing || state == .refining
         switch state {
         case .idle, .writing:
             return
@@ -98,7 +97,7 @@ final class DictationController {
             work = nil
         }
         state = .idle
-        if announce { onCancelled?() }
+        onCancelled?()
     }
 
     func transcribe(_ samples: [Float]) -> Task<Void, Never>? {

@@ -63,7 +63,7 @@ final class StatusMenu: NSObject {
         status.target = self
         for (source, row) in zip(Configuration.Source.allCases, sources) {
             row.target = self
-            row.representedObject = source.rawValue
+            row.representedObject = source
             menu.addItem(row)
         }
         menu.addItem(.separator())
@@ -119,6 +119,14 @@ final class StatusMenu: NSObject {
         lastTranscript.isHidden = transcript.isEmpty || state != .idle
     }
 
+    func updateElapsed(feedback: FeedbackSnapshot) {
+        guard feedback.kind == .recording else { return }
+        let label = feedback.menuTitle
+        status.title = label
+        item.button?.setAccessibilityLabel("VoxInput，\(label)")
+        item.button?.toolTip = "VoxInput · \(label)"
+    }
+
     func setError(_ message: String?, title: String = "上次听写失败") {
         errorMessage = message
         errorTitle = title
@@ -165,8 +173,7 @@ final class StatusMenu: NSObject {
     }
 
     @objc private func useSource(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String,
-              let source = Configuration.Source(rawValue: value) else { return }
+        guard let source = item.representedObject as? Configuration.Source else { return }
         do { try selectSource(source) }
         catch { showError("无法切换识别来源", error) }
     }

@@ -232,14 +232,16 @@ enum LocalModel: String, CaseIterable {
         let manager = FileManager.default
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ArchiveFixture.self]
-        let (updates, progress) = AsyncStream<(Double, Int64)>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (updates, progress) = AsyncStream<(Double, Int64)>.makeStream()
         let archive = try await model.fetchFile(from: model.archiveURL!, expectedBytes: model.downloadBytes, configuration: configuration) { progress.yield(($0, $1)) }
         defer { try? manager.removeItem(at: archive) }
         progress.finish()
-        var fractions = updates.makeAsyncIterator()
-        guard let (fraction, bytes) = await fractions.next(), fraction == 1, bytes == ArchiveFixture.data.count,
+        var reported: [(Double, Int64)] = []
+        for await item in updates { reported.append(item) }
+        guard let last = reported.last, last.0 == 1, last.1 == ArchiveFixture.data.count,
+              reported.count < ArchiveFixture.chunks,
               try Data(contentsOf: archive) == ArchiveFixture.data else {
-            throw AudioInputError("Model download did not report progress or keep the downloaded file.")
+            throw AudioInputError("Model download did not throttle or report final progress.")
         }
 
         let (inFlight, started) = AsyncStream<Double>.makeStream()
@@ -318,7 +320,9 @@ enum LocalModel: String, CaseIterable {
         let expectedBytes: Int64
         let progress: @Sendable (Double, Int64) -> Void
         let completion: CheckedContinuation<URL, Error>
-        // URLSession delivers both completion callbacks on its serial delegate queue.
+        private let minProgressInterval: Duration = .milliseconds(50)
+        // URLSession delivers delegate callbacks on its serial delegate queue.
+        private var lastProgressTime: ContinuousClock.Instant?
         private var result: Result<URL, Error>?
 
         init(expectedBytes: Int64, progress: @escaping @Sendable (Double, Int64) -> Void, completion: CheckedContinuation<URL, Error>) {
@@ -332,6 +336,13 @@ enum LocalModel: String, CaseIterable {
                         totalBytesExpectedToWrite: Int64) {
             // Pinned download size also gives progress when the CDN omits Content-Length.
             let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
+            let now = ContinuousClock.now
+            let isFirst = lastProgressTime == nil
+            let isComplete = totalBytesWritten >= expected
+            if !isFirst, !isComplete, let last = lastProgressTime, now - last < minProgressInterval {
+                return
+            }
+            lastProgressTime = now
             progress(min(1, Double(totalBytesWritten) / Double(expected)), totalBytesWritten)
         }
 
@@ -363,6 +374,7 @@ enum LocalModel: String, CaseIterable {
     }
 
     private final class ArchiveFixture: URLProtocol, @unchecked Sendable {
+        static let chunks = 16
         static let data = Data(count: 65_536)
 
         override class func canInit(with request: URLRequest) -> Bool { true }
@@ -376,7 +388,12 @@ enum LocalModel: String, CaseIterable {
                 client?.urlProtocol(self, didLoad: Self.data.prefix(Self.data.count / 2))
                 return
             }
-            client?.urlProtocol(self, didLoad: Self.data)
+            let chunkSize = Self.data.count / Self.chunks
+            for index in 0..<Self.chunks {
+                let start = index * chunkSize
+                let end = index == Self.chunks - 1 ? Self.data.count : start + chunkSize
+                client?.urlProtocol(self, didLoad: Self.data[start..<end])
+            }
             client?.urlProtocolDidFinishLoading(self)
         }
 

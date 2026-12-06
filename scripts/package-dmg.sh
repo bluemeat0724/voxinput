@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p "$PWD/.build"
 staging="$(mktemp -d "$PWD/.build/VoxInput-dmg.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
+trap 'exit 1' HUP INT TERM
 payload="$staging/payload"
 sh scripts/build-app.sh --release "$payload" "$@"
 app="$payload/VoxInput.app"

@@ -111,7 +111,10 @@ actor LocalRecognizer {
                 coreMLPrepared = true
                 let seconds = ProcessInfo.processInfo.systemUptime - start
                 log.info("Core ML ready in \(seconds, format: .fixed(precision: 3), privacy: .public) s.")
+            } catch is CancellationError {
+                return
             } catch {
+                if Task.isCancelled { return }
                 coreMLFailed = true
                 log.error("Core ML preparation failed: \(error.localizedDescription, privacy: .public)")
             }
@@ -124,23 +127,31 @@ actor LocalRecognizer {
         try Task.checkCancellation()
         guard !samples.isEmpty else { throw AudioInputError("No audio to recognize.") }
         if kind == .senseVoiceCoreML {
-            let fallbackInstalled = LocalModel.senseVoice.isInstalled(in: fallbackDirectory)
-            if #available(macOS 14, *), !coreMLFailed, kind.isInstalled(in: directory),
-               !(preparation != nil && fallbackInstalled) {
-                do {
-                    let text = try await coreML.recognize(samples, useITN: useITN)
-                    try Task.checkCancellation()
-                    coreMLPrepared = true
-                    lastModel = .senseVoiceCoreML
-                    return text
-                } catch {
-                    try Task.checkCancellation()
-                    guard fallbackInstalled else { throw error }
-                    coreMLFailed = true
-                    log.error("Core ML failed, using SenseVoice ONNX: \(error.localizedDescription, privacy: .public)")
+            var fallbackInstalled: Bool?
+            if #available(macOS 14, *), !coreMLFailed, coreMLPrepared || kind.isInstalled(in: directory) {
+                let deferToFallback = preparation != nil && {
+                    let installed = LocalModel.senseVoice.isInstalled(in: fallbackDirectory)
+                    fallbackInstalled = installed
+                    return installed
+                }()
+                if !deferToFallback {
+                    do {
+                        let text = try await coreML.recognize(samples, useITN: useITN)
+                        try Task.checkCancellation()
+                        coreMLPrepared = true
+                        lastModel = .senseVoiceCoreML
+                        return text
+                    } catch {
+                        try Task.checkCancellation()
+                        let hasFallback = fallbackInstalled ?? LocalModel.senseVoice.isInstalled(in: fallbackDirectory)
+                        fallbackInstalled = hasFallback
+                        guard hasFallback else { throw error }
+                        coreMLFailed = true
+                        log.error("Core ML failed, using SenseVoice ONNX: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
             }
-            guard fallbackInstalled else {
+            guard fallbackInstalled ?? LocalModel.senseVoice.isInstalled(in: fallbackDirectory) else {
                 throw AudioInputError("请在「语音识别」中下载 SenseVoice Core ML 或 SenseVoice ONNX。")
             }
             if lastModel != .senseVoice {

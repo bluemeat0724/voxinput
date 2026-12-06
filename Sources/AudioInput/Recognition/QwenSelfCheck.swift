@@ -2,6 +2,13 @@ import Foundation
 
 extension QwenRecognizer {
     static func selfCheck() async throws {
+        for shared in [URLSession.cloud15s, URLSession.cloud30s, URLSession.cloud60s120s] {
+            let config = shared.configuration
+            guard config.httpCookieStorage == nil, !config.httpShouldSetCookies,
+                  config.urlCredentialStorage == nil, config.urlCache == nil else {
+                throw AudioInputError("Shared cloud URLSession must disable cookies, credentials, and cache.")
+            }
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [QwenFixture.self]
         let session = URLSession(configuration: configuration)
@@ -20,6 +27,11 @@ extension QwenRecognizer {
             (.plan, CloudProfile(key: plan.key, baseURL: pay.baseURL)),
             (.payAsYouGo, CloudProfile(key: pay.key, baseURL: plan.baseURL)),
             (.payAsYouGo, CloudProfile(key: pay.key, baseURL: pay.baseURL + "?key=not-allowed")),
+            (.payAsYouGo, CloudProfile(key: pay.key, baseURL: "https://proxy.example.invalid/compatible-mode/v1")),
+            (.payAsYouGo, CloudProfile(key: pay.key, baseURL: "https://maas.qianwenaiapi.com:8443/compatible-mode/v1")),
+            (.payAsYouGo, CloudProfile(key: pay.key, baseURL: "https://.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")),
+            (.payAsYouGo, CloudProfile(key: pay.key, baseURL: "https://ws..maas.aliyuncs.com/compatible-mode/v1")),
+            (.plan, CloudProfile(key: plan.key, baseURL: "https://token-plan.maas.qianwenaiapi.com:8443/compatible-mode/v1")),
         ] {
             guard (try? QwenRecognizer(source: source, profile: profile, session: session)) == nil else {
                 throw AudioInputError("Qwen accepted a mismatched key or invalid Base URL.")
@@ -30,6 +42,7 @@ extension QwenRecognizer {
             ("workspace-denied", "请检查 Base URL 和工作空间权限"),
             ("empty", "No speech was recognized."),
             ("missing", "Qwen ASR response did not contain output.text."),
+            ("oversized", "超过大小上限"),
         ] {
             let profile = CloudProfile(key: key, baseURL: Configuration.Source.payAsYouGo.defaultBaseURL)
             let recognizer = try QwenRecognizer(source: .payAsYouGo, profile: profile, session: session)
@@ -41,15 +54,18 @@ extension QwenRecognizer {
             throw AudioInputError("Qwen fixture failed for \(key).")
         }
 
-        for (key, expected) in [("deepseek-test", "测试成功。"), ("deepseek-busy", "HTTP 503")] {
+        for (key, expected) in [("deepseek-test", "测试成功。"), ("deepseek-busy", "HTTP 503"), ("deepseek-oversized", "超过大小上限")] {
             let recognizer = try DeepSeekRecognizer(key: key, session: session)
             do {
                 let text = try await recognizer.recognize([-1, 0, 1])
                 guard key == "deepseek-test", text == expected else {
                     throw AudioInputError("DeepSeek fixture returned the wrong text.")
                 }
-            } catch let error as AudioInputError where key == "deepseek-busy" && error.message.contains(expected) {
+            } catch let error as AudioInputError where key != "deepseek-test" && error.message.contains(expected) {
                 continue
+            }
+            if key != "deepseek-test" {
+                throw AudioInputError("DeepSeek fixture failed for \(key).")
             }
         }
 
@@ -115,6 +131,10 @@ private final class QwenFixture: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didFailWithError: AudioInputError("Unexpected DeepSeek multipart WAV request."))
                 return
             }
+            if authorization == "Bearer deepseek-oversized" {
+                respond(status: 200, data: Data(repeating: 32, count: 128 * 1024 + 1))
+                return
+            }
             let busy = authorization == "Bearer deepseek-busy"
             respond(status: busy ? 503 : 200, json: busy ? "{}" : #"{"text":"测试成功。","duration_ms":1}"#)
             return
@@ -160,6 +180,10 @@ private final class QwenFixture: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: AudioInputError("Unexpected Qwen request or WAV payload."))
             return
         }
+        if authorization == "Bearer oversized" {
+            respond(status: 200, data: Data(repeating: 32, count: 128 * 1024 + 1))
+            return
+        }
         let (status, result) = switch authorization {
         case "Bearer denied": (401, #"{"request_id":"check-id"}"#)
         case "Bearer workspace-denied": (403, #"{"code":"Endpoint.AccessDenied"}"#)
@@ -171,10 +195,14 @@ private final class QwenFixture: URLProtocol, @unchecked Sendable {
     }
 
     private func respond(status: Int, json: String) {
+        respond(status: status, data: Data(json.utf8))
+    }
+
+    private func respond(status: Int, data: Data) {
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
 

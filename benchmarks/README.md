@@ -48,7 +48,7 @@ AUDIO_INPUT_LOCAL_MODEL=sensevoice-small-coreml-int8 AUDIO_INPUT_USE_ITN=1 \
 
 1. 先各发一条请求确认端点、模型权限和输出格式，再按每个样本三轮串行测量，轮换服务顺序。使用同一网络和代理。凭据从本机 `.env` 或 `~/Library/Application Support/audio_input/profiles/` 读取。把密钥通过进程内的请求头或 curl 的标准输入传入，日志只记服务名、模型、状态、耗时和测试输出。
 2. 云端 ASR 给每个服务发送相同 WAV。Gemini 从 `GEMINI_ASR_MODELS` 读模型 ID，用 `GEMINI_API_KEY` 作 `x-goog-api-key` 请求头。DeepSeek 和千问可用 [现有 CLI](../docs/development.md#环境变量) 做单条验证。为统一正式测速口径，按下表直接调用 HTTP 接口。 [Gemini 转写 API](https://aistudio.google.com/docs/transcribe) · [DeepSeek 请求实现](../Sources/AudioInput/Recognition/DeepSeekRecognizer.swift) · [千问请求实现](../Sources/AudioInput/Recognition/QwenRecognizer.swift)
-3. 纠错阶段为所有模型提供相同的固定输入。取当前客户端的系统提示词，并把包含 `transcript`、可选 `dictionary` 和 `memory` 的 JSON 对象编码为用户消息。同一轮固定提示词和输入。请求格式、模型 ID 和思考设置以当前客户端及预设为准。比较思考档位时，把不同档位单独计时。 [纠错请求实现](../Sources/AudioInput/Enhancement/CorrectionClient.swift) · [内置模型预设](../Sources/AudioInput/Resources/correction-models.yaml)
+3. 纠错阶段为所有模型提供相同的固定输入。取当前客户端的系统提示词，并把包含 `transcript`、可选 `dictionary` 和 `memory` 的 JSON 对象编码为用户消息。同一轮固定提示词和输入。请求格式、模型 ID 和思考设置以当前客户端及预设为准。比较思考档位时，把不同档位单独计时。 [纠错请求实现](../Sources/AudioInput/Enhancement/CorrectionClient.swift) · [内置模型预设](../Sources/AudioInput/Resources/correction-models.json)
 
 | ASR 服务 | 请求与读回 |
 | --- | --- |

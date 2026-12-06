@@ -6,6 +6,7 @@ actor SenseVoiceCoreML {
     private let directory: URL
     private var models: (preprocessor: MLModel, encoder: MLModel, vocabulary: [String])?
     private static let maxSamples = 30 * AudioRecorder.sampleRate
+    private static let tagRegex = try! NSRegularExpression(pattern: #"<\|[^|]*\|>"#)
 
     init(directory: URL) { self.directory = directory }
 
@@ -62,11 +63,15 @@ actor SenseVoiceCoreML {
         let searchStart = limit - 2 * AudioRecorder.sampleRate
         var bestEnd = limit
         var lowestEnergy = Float.infinity
-        for end in stride(from: limit, through: searchStart + window, by: -window) {
-            let energy = samples[(end - window)..<end].reduce(Float.zero) { $0 + $1 * $1 }
-            if energy < lowestEnergy {
-                lowestEnergy = energy
-                bestEnd = end
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for end in stride(from: limit, through: searchStart + window, by: -window) {
+                var energy: Float = 0
+                vDSP_svesq(base.advanced(by: end - window), 1, &energy, vDSP_Length(window))
+                if energy < lowestEnergy {
+                    lowestEnergy = energy
+                    bestEnd = end
+                }
             }
         }
         return bestEnd
@@ -86,6 +91,42 @@ actor SenseVoiceCoreML {
             }
             offset = end
         }
+
+        // Verify Float16 -> Float32 conversion preserves values, ties, and non-finite detection.
+        var halves: [Float16] = [-2.5, 0, 1.25, 1.25, .infinity, .nan]
+        let halfCount = halves.count
+        var floats = [Float](repeating: 0, count: halfCount)
+        halves.withUnsafeMutableBytes { raw in
+            floats.withUnsafeMutableBufferPointer { dst in
+                convertFloat16ToFloat32(from: raw.baseAddress!, to: dst.baseAddress!, count: halfCount)
+            }
+        }
+        guard floats[0] == -2.5, floats[1] == 0, floats[2] == 1.25, floats[3] == 1.25,
+              floats[4].isInfinite, floats[5].isNaN else {
+            throw AudioInputError("Core ML Float16 conversion did not preserve expected values.")
+        }
+        let cleaned = stripTags("<|zh|><|NEUTRAL|>▁hello<|withitn|>▁world")
+        guard cleaned == "hello world" else {
+            throw AudioInputError("Core ML tag stripping returned unexpected text.")
+        }
+    }
+
+    private static func convertFloat16ToFloat32(from source: UnsafeMutableRawPointer,
+                                                to destination: UnsafeMutablePointer<Float>,
+                                                count: Int) {
+        guard count > 0 else { return }
+        var src = vImage_Buffer(data: source, height: 1, width: vImagePixelCount(count),
+                                rowBytes: count * MemoryLayout<Float16>.stride)
+        var dst = vImage_Buffer(data: destination, height: 1, width: vImagePixelCount(count),
+                                rowBytes: count * MemoryLayout<Float>.stride)
+        vImageConvert_Planar16FtoPlanarF(&src, &dst, 0)
+    }
+
+    private static func stripTags(_ text: String) -> String {
+        let stripped = tagRegex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: ""
+        )
+        return stripped.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
     }
 
     private static func transcribe(_ samples: ArraySlice<Float>, useITN: Bool,
@@ -94,9 +135,13 @@ actor SenseVoiceCoreML {
         let waveform = try MLMultiArray(shape: [1, NSNumber(value: n)], dataType: .float32)
         var scale: Float = 32_768
         let input = waveform.dataPointer.assumingMemoryBound(to: Float.self)
-        memset(input, 0, n * MemoryLayout<Float>.stride)
         samples.withUnsafeBufferPointer { buffer in
-            vDSP_vsmul(buffer.baseAddress!, 1, &scale, input, 1, vDSP_Length(buffer.count))
+            if let base = buffer.baseAddress, !buffer.isEmpty {
+                vDSP_vsmul(base, 1, &scale, input, 1, vDSP_Length(buffer.count))
+            }
+        }
+        if samples.count < n {
+            memset(input.advanced(by: samples.count), 0, (n - samples.count) * MemoryLayout<Float>.stride)
         }
         let audio = try MLDictionaryFeatureProvider(dictionary: ["waveform": waveform])
         guard let features = try preprocessor.prediction(from: audio).featureValue(for: "features")?.multiArrayValue,
@@ -109,12 +154,18 @@ actor SenseVoiceCoreML {
             throw AudioInputError("Core ML 音频特征超出支持范围。")
         }
         let speech = try MLMultiArray(shape: [1, NSNumber(value: bucket), 560], dataType: .float32)
-        memset(speech.dataPointer, 0, speech.count * MemoryLayout<Float>.stride)
+        let featureCount = frames * 560
+        let speechBuffer = speech.dataPointer.assumingMemoryBound(to: Float.self)
         if features.dataType == .float32 {
-            memcpy(speech.dataPointer, features.dataPointer, frames * 560 * MemoryLayout<Float>.stride)
+            memcpy(speechBuffer, features.dataPointer, featureCount * MemoryLayout<Float>.stride)
+        } else if features.dataType == .float16 {
+            convertFloat16ToFloat32(from: features.dataPointer, to: speechBuffer, count: featureCount)
         } else {
-            let buffer = speech.dataPointer.assumingMemoryBound(to: Float.self)
-            for i in 0..<(frames * 560) { buffer[i] = features[i].floatValue }
+            for i in 0..<featureCount { speechBuffer[i] = features[i].floatValue }
+        }
+        if featureCount < speech.count {
+            memset(speechBuffer.advanced(by: featureCount), 0,
+                   (speech.count - featureCount) * MemoryLayout<Float>.stride)
         }
         let lengths = try MLMultiArray(shape: [1], dataType: .int32)
         lengths[0] = NSNumber(value: frames)
@@ -132,26 +183,38 @@ actor SenseVoiceCoreML {
             throw AudioInputError("Core ML 返回了无效的识别结果。")
         }
         let width = vocabulary.count
-        let values = logits.dataPointer.assumingMemoryBound(to: Float.self)
-        var row = [Float](repeating: 0, count: width)
+        let frameStride = logits.strides[1].intValue
         var previous = -1
         var pieces: [String] = []
-        for frame in 0..<(frames + 4) {
-            var best: Float = 0
-            var index: vDSP_Length = 0
-            let offset = frame * logits.strides[1].intValue
-            if logits.dataType == .float32 {
-                vDSP_maxvi(values.advanced(by: offset), 1, &best, &index, vDSP_Length(width))
-            } else {
-                let halves = logits.dataPointer.assumingMemoryBound(to: Float16.self).advanced(by: offset)
-                for i in 0..<width { row[i] = Float(halves[i]) }
-                vDSP_maxvi(row, 1, &best, &index, vDSP_Length(width))
+        if logits.dataType == .float32 {
+            let values = logits.dataPointer.assumingMemoryBound(to: Float.self)
+            for frame in 0..<(frames + 4) {
+                var best: Float = 0
+                var index: vDSP_Length = 0
+                vDSP_maxvi(values.advanced(by: frame * frameStride), 1, &best, &index, vDSP_Length(width))
+                guard best.isFinite else { throw AudioInputError("Core ML 返回了无效的识别分数。") }
+                if index != 0 && Int(index) != previous { pieces.append(vocabulary[Int(index)]) }
+                previous = Int(index)
             }
-            guard best.isFinite else { throw AudioInputError("Core ML 返回了无效的识别分数。") }
-            if index != 0 && Int(index) != previous { pieces.append(vocabulary[Int(index)]) }
-            previous = Int(index)
+        } else {
+            let halves = logits.dataPointer.assumingMemoryBound(to: Float16.self)
+            var row = [Float](repeating: 0, count: width)
+            try row.withUnsafeMutableBufferPointer { rowBuffer in
+                let dst = rowBuffer.baseAddress!
+                for frame in 0..<(frames + 4) {
+                    var best: Float = 0
+                    var index: vDSP_Length = 0
+                    convertFloat16ToFloat32(
+                        from: UnsafeMutableRawPointer(halves.advanced(by: frame * frameStride)),
+                        to: dst, count: width
+                    )
+                    vDSP_maxvi(dst, 1, &best, &index, vDSP_Length(width))
+                    guard best.isFinite else { throw AudioInputError("Core ML 返回了无效的识别分数。") }
+                    if index != 0 && Int(index) != previous { pieces.append(vocabulary[Int(index)]) }
+                    previous = Int(index)
+                }
+            }
         }
-        return pieces.joined().replacingOccurrences(of: "<\\|[^|]*\\|>", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
+        return stripTags(pieces.joined())
     }
 }

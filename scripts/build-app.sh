@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+caller_pwd="$PWD"
 cd "$(dirname "$0")/.."
 
 if [ "${1:-}" = --release ]; then
@@ -7,7 +8,10 @@ if [ "${1:-}" = --release ]; then
         printf '%s\n' "Usage: sh scripts/build-app.sh --release STAGING_DIRECTORY" >&2
         exit 1
     fi
-    destination="$2"
+    case "$2" in
+        /*) destination="$2" ;;
+        *) destination="$caller_pwd/$2" ;;
+    esac
     name=VoxInput
     shift 2
 else
@@ -85,8 +89,7 @@ fi
 cp "$binary" "$bundle/Contents/MacOS/VoxInput"
 ln -sfn VoxInput "$bundle/Contents/MacOS/AudioInput"
 cp scripts/resources/recognition-test.wav scripts/resources/StatusVTemplate.pdf "$bundle/Contents/Resources/"
-cp Sources/AudioInput/Resources/correction-models.yaml "$bundle/Contents/Resources/"
-cp scripts/resources/third-party-licenses/Yams-LICENSE.txt "$bundle/Contents/Resources/"
+cp Sources/AudioInput/Resources/correction-models.json "$bundle/Contents/Resources/"
 iconset="$staging/VoxInput.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do

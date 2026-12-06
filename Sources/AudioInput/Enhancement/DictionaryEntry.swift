@@ -23,6 +23,8 @@ struct DictionaryEntry: Codable, Equatable {
             return try validated(JSONDecoder().decode([Self].self, from: data))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return []
+        } catch let error as AudioInputError {
+            throw error
         } catch {
             throw AudioInputError("无法读取词典。请检查 correction-dictionary.json 后重新打开设置。")
         }

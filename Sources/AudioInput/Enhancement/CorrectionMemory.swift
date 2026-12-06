@@ -16,6 +16,8 @@ enum CorrectionMemory {
             return content
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return ""
+        } catch let error as AudioInputError {
+            throw error
         } catch {
             throw AudioInputError("无法读取 Memory。请检查配置文件后重新打开设置。")
         }
@@ -30,6 +32,6 @@ enum CorrectionMemory {
     }
 
     static func hasContent(_ content: String) -> Bool {
-        !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        content.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
     }
 }

@@ -42,14 +42,11 @@ enum FeedbackKind: Equatable {
         if case .notice(_, _, let blocking) = self { return blocking }
         return false
     }
-
-    var isCard: Bool { false }
 }
 
 enum FeedbackDismiss: Equatable {
     case none
     case auto(TimeInterval)
-    case persist
 }
 
 struct FeedbackSnapshot: Equatable {

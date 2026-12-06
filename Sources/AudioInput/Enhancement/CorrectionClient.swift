@@ -17,12 +17,6 @@ struct CorrectionClient {
         let transcript: String
         let dictionary: [DictionaryEntry]?
         let memory: String?
-
-        init(transcript: String, dictionary: [DictionaryEntry]? = nil, memory: String? = nil) {
-            self.transcript = transcript
-            self.dictionary = dictionary
-            self.memory = memory
-        }
     }
 
     private struct Response: Decodable {
@@ -66,17 +60,13 @@ struct CorrectionClient {
     private let session: URLSession
 
     init(provider: CorrectionProvider, session: URLSession? = nil) throws {
-        let provider = try provider.validated()
-        let preset = try provider.preset
+        let (provider, preset, endpoint) = try provider.validatedWithEndpoint()
         model = preset.id
         thinking = preset.thinking
         isGemini = provider.kind == .gemini
         key = provider.key
-        endpoint = try provider.endpoint()
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 15
-        self.session = session ?? URLSession(configuration: configuration)
+        self.endpoint = endpoint
+        self.session = session ?? .cloud15s
     }
 
     func correct(_ transcript: String, dictionary: [DictionaryEntry] = [], memory: String? = nil) async throws -> String {
@@ -118,19 +108,13 @@ struct CorrectionClient {
 
         let data: Data
         do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirect())
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse else { throw AudioInputError("纠错服务返回了无效的响应。") }
-            guard (200..<300).contains(http.statusCode) else { throw Self.httpError(http.statusCode) }
-            guard response.expectedContentLength <= Self.responseLimit else {
-                throw AudioInputError("纠错响应超过大小上限。")
+            (data, _) = try await session.boundedBytes(
+                for: request, limit: Self.responseLimit,
+                oversizedMessage: "纠错响应超过大小上限。",
+                invalidResponseMessage: "纠错服务返回了无效的响应。"
+            ) { http in
+                guard (200..<300).contains(http.statusCode) else { throw Self.httpError(http.statusCode) }
             }
-            var collected = Data()
-            for try await byte in bytes {
-                guard collected.count < Self.responseLimit else { throw AudioInputError("纠错响应超过大小上限。") }
-                collected.append(byte)
-            }
-            data = collected
         } catch let error as URLError {
             try Task.checkCancellation()
             if error.code == .timedOut { throw AudioInputError("大模型纠错超时。") }

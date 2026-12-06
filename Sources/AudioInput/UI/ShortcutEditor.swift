@@ -100,6 +100,14 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        removeMonitor()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        removeMonitor()
+    }
+
+    private func removeMonitor() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         commandGesture.reset()

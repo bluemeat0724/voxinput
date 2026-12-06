@@ -3,6 +3,8 @@ import Foundation
 struct DeepSeekRecognizer {
     private struct Response: Decodable { let text: String }
 
+    private static let endpoint = URL(string: "https://api.deepseek.com/v1/tools/asr")!
+
     private let key: String
     private let session: URLSession
 
@@ -11,54 +13,57 @@ struct DeepSeekRecognizer {
             throw AudioInputError("请输入有效的 DeepSeek API Key。")
         }
         self.key = key
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 120
-        self.session = session ?? URLSession(configuration: configuration)
+        self.session = session ?? .cloud60s120s
     }
 
     func recognize(_ samples: [Float]) async throws -> String {
         try Task.checkCancellation()
-        guard !samples.isEmpty, samples.count <= AudioRecorder.sampleRate * 120 else {
-            throw AudioInputError("DeepSeek ASR 需要一段不超过 120 秒的音频。")
+        guard !samples.isEmpty, samples.count <= AudioRecorder.sampleRate * AudioRecorder.maxSeconds else {
+            throw AudioInputError("DeepSeek ASR 需要一段不超过 \(AudioRecorder.maxSeconds) 秒的音频。")
         }
         let boundary = UUID().uuidString
         let header = "--\(boundary)\r\n"
             + "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
             + "Content-Type: audio/wav\r\n\r\n"
-        var body = Data(header.utf8)
-        body.append(AudioRecorder.wav(samples))
-        body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
+        let footer = "\r\n--\(boundary)--\r\n"
+        let wav = AudioRecorder.wav(samples)
+        var body = Data()
+        body.reserveCapacity(header.utf8.count + wav.count + footer.utf8.count)
+        body.append(contentsOf: header.utf8)
+        body.append(wav)
+        body.append(contentsOf: footer.utf8)
 
-        var request = URLRequest(url: URL(string: "https://api.deepseek.com/v1/tools/asr")!)
+        var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         let data: Data
-        let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request, delegate: NoRedirect())
+            (data, _) = try await session.boundedBytes(
+                for: request, limit: 128 * 1024,
+                oversizedMessage: "DeepSeek 转写响应超过大小上限。",
+                invalidResponseMessage: "DeepSeek ASR 返回了无效的响应。"
+            ) { http in
+                guard (200..<300).contains(http.statusCode) else {
+                    let hint = switch http.statusCode {
+                    case 400: "服务未接受音频格式。"
+                    case 401, 403: "请检查 API Key 和服务权限。"
+                    case 402: "请检查账户余额。"
+                    case 408, 504: "请求超时，请重试。"
+                    case 413: "请缩短录音后重试。"
+                    case 429, 503: "请稍后重试。"
+                    default: "请检查服务状态或重试。"
+                    }
+                    throw AudioInputError("DeepSeek 转写失败（HTTP \(http.statusCode)）。\(hint)")
+                }
+            }
         } catch let error as URLError {
             try Task.checkCancellation()
             if error.code == .timedOut { throw AudioInputError("DeepSeek ASR 请求超时。请重试。") }
             throw AudioInputError("无法连接 DeepSeek ASR。请检查网络后重试。")
         }
-        guard let http = response as? HTTPURLResponse else {
-            throw AudioInputError("DeepSeek ASR 返回了无效的响应。")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let hint = switch http.statusCode {
-            case 400: "服务未接受音频格式。"
-            case 401, 403: "请检查 API Key 和服务权限。"
-            case 402: "请检查账户余额。"
-            case 408, 504: "请求超时，请重试。"
-            case 413: "请缩短录音后重试。"
-            case 429, 503: "请稍后重试。"
-            default: "请检查服务状态或重试。"
-            }
-            throw AudioInputError("DeepSeek 转写失败（HTTP \(http.statusCode)）。\(hint)")
-        }
+        try Task.checkCancellation()
         guard let result = try? JSONDecoder().decode(Response.self, from: data) else {
             throw AudioInputError("DeepSeek ASR 响应缺少转写文本。")
         }

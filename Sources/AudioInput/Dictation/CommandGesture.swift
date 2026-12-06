@@ -29,8 +29,12 @@ struct CommandGesture {
                 pending = nil
                 return side.isAlone(flags) ? side : nil
             }
-            if !side.isAlone(flags) { pending = nil }
-            return nil
+            if !side.isDown(flags) {
+                pending = nil
+            } else {
+                if !side.isAlone(flags) { pending = nil }
+                return nil
+            }
         }
         let side: Side = keyCode == Side.left.keyCode ? .left : .right
         if keyCode == side.keyCode && side.isDown(flags) && side.isAlone(flags) { pending = side }
@@ -61,6 +65,20 @@ struct CommandGesture {
               gesture.flagsChanged(keyCode: Side.left.keyCode, flags: right) == nil,
               gesture.flagsChanged(keyCode: Side.right.keyCode, flags: []) == nil else {
             throw AudioInputError("Pressing both Command keys triggered a single-key shortcut.")
+        }
+
+        // Lost key-up recovery: a subsequent modifier event showing the pending side is up clears pending.
+        _ = gesture.flagsChanged(keyCode: Side.left.keyCode, flags: left)
+        guard gesture.pending == .left,
+              gesture.flagsChanged(keyCode: UInt16(kVK_CapsLock), flags: [.capsLock]) == nil,
+              gesture.pending == nil else {
+            throw AudioInputError("Stale Command gesture did not clear after a lost key-up.")
+        }
+        _ = gesture.flagsChanged(keyCode: Side.left.keyCode, flags: left)
+        guard gesture.flagsChanged(keyCode: Side.right.keyCode, flags: right) == nil,
+              gesture.pending == .right,
+              gesture.flagsChanged(keyCode: Side.right.keyCode, flags: []) == .right else {
+            throw AudioInputError("Lost key-up blocked a subsequent opposite Command gesture.")
         }
     }
 }

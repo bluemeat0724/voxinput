@@ -3,6 +3,10 @@ import AppKit
 @MainActor
 final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableViewDelegate,
                                     NSTextFieldDelegate, NSTextViewDelegate {
+    private static let standardColumnID = NSUserInterfaceItemIdentifier("DictionaryEntry")
+    private static let aliasesColumnID = NSUserInterfaceItemIdentifier("Misrecognitions")
+    private static let cellID = NSUserInterfaceItemIdentifier("DictionaryCell")
+
     private let table = NSTableView()
     private let list = NSScrollView()
     private let add = NSButton(title: "添加词条…", target: nil, action: nil)
@@ -39,11 +43,11 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         alignment = .leading
         spacing = 12
 
-        let terms = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("DictionaryEntry"))
+        let terms = NSTableColumn(identifier: Self.standardColumnID)
         terms.title = "标准写法"
         terms.width = 160
         terms.resizingMask = []
-        let aliases = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Misrecognitions"))
+        let aliases = NSTableColumn(identifier: Self.aliasesColumnID)
         aliases.title = "误识词"
         table.addTableColumn(terms)
         table.addTableColumn(aliases)
@@ -166,13 +170,19 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let entry = entries[row]
-        let label = NSTextField(labelWithString: tableColumn === table.tableColumns[0]
-                                ? entry.standard : entry.misrecognitions.joined(separator: "、"))
+        let text = tableColumn?.identifier == Self.standardColumnID
+            ? entry.standard : entry.misrecognitions.joined(separator: "、")
+        if let cell = tableView.makeView(withIdentifier: Self.cellID, owner: self) as? NSTableCellView {
+            cell.textField?.stringValue = text
+            return cell
+        }
+        let label = NSTextField(labelWithString: text)
         label.usesSingleLineMode = true
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         let cell = NSTableCellView()
+        cell.identifier = Self.cellID
         cell.addSubview(label)
         cell.textField = label
         NSLayoutConstraint.activate([

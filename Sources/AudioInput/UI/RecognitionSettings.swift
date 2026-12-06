@@ -315,8 +315,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         let navigation = NSScrollView()
         navigation.documentView = sidebar
         navigation.drawsBackground = false
-        let divider = NSBox()
+        let divider = NSBox(frame: NSRect(x: 0, y: 0, width: 1, height: 100))
         divider.boxType = .separator
+        divider.setContentHuggingPriority(.defaultLow, for: .vertical)
         let document = SettingsDocumentView()
         scroll.documentView = document
         scroll.hasVerticalScroller = true
@@ -337,7 +338,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         document.addSubview(body)
         NSLayoutConstraint.activate([
             navigation.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            navigation.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            navigation.topAnchor.constraint(equalTo: content.topAnchor),
             navigation.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             navigation.widthAnchor.constraint(equalToConstant: 148),
             divider.leadingAnchor.constraint(equalTo: navigation.trailingAnchor),
@@ -358,8 +359,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         ] + pages.map { $0.widthAnchor.constraint(equalTo: body.widthAnchor) })
         window.initialFirstResponder = sidebar
         sidebar.reloadData()
-        sidebar.selectRowIndexes(IndexSet(integer: Page.enhancement.rawValue), byExtendingSelection: false)
-        showPage(.enhancement)
+        selectPage(.enhancement, force: true)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { Page.allCases.count }
@@ -389,7 +389,18 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard let selected = Page(rawValue: sidebar.selectedRow) else { return }
-        showPage(selected)
+        if selected != page { showPage(selected) }
+    }
+
+    private func selectPage(_ page: Page, force: Bool = false) {
+        let row = page.rawValue
+        let needsRowChange = sidebar.selectedRow != row
+        if needsRowChange {
+            sidebar.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        if force || self.page != page {
+            showPage(page)
+        }
     }
 
     private func showPage(_ page: Page) {
@@ -465,13 +476,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
 
     func open(_ source: Configuration.Source, showRecognition: Bool, selectAfterSave: Bool = false) {
         let visible = window?.isVisible == true
+        if !visible {
+            correctionSettings.resetDrafts()
+        }
         if showRecognition || !visible {
             selectOnSave = selectAfterSave ? source : nil
             loadSource(source, keepDraft: visible)
         }
         if showRecognition {
-            sidebar.selectRowIndexes(IndexSet(integer: Page.recognition.rawValue), byExtendingSelection: false)
-            showPage(.recognition)
+            selectPage(.recognition)
         }
         showWindow(nil)
         if #available(macOS 14, *) { NSApp.activate() }
@@ -538,8 +551,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         switch sender {
         case enableRerecognition: next.cloudASREnabled = enableRerecognition.state == .on
         case rerecognitionService:
-            let choice = rerecognitionService.selectedItem?.representedObject as? String
-            next.cloudASRSource = choice.flatMap(Source.init(rawValue:))
+            next.cloudASRSource = rerecognitionService.selectedItem?.representedObject as? Source
         case enableCorrection: next.correctionEnabled = enableCorrection.state == .on
         case useDictionary: next.dictionaryEnabled = useDictionary.state == .on
         case useMemory: next.memoryEnabled = useMemory.state == .on
@@ -553,20 +565,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         open(enhancement.cloudASRSource ?? .plan, showRecognition: true)
     }
 
-    @objc private func openCorrectionSettings() {
-        sidebar.selectRowIndexes(IndexSet(integer: Page.correction.rawValue), byExtendingSelection: false)
-        showPage(.correction)
-    }
+    @objc private func openCorrectionSettings() { selectPage(.correction) }
 
-    @objc private func openDictionarySettings() {
-        sidebar.selectRowIndexes(IndexSet(integer: Page.dictionary.rawValue), byExtendingSelection: false)
-        showPage(.dictionary)
-    }
+    @objc private func openDictionarySettings() { selectPage(.dictionary) }
 
-    @objc private func openMemorySettings() {
-        sidebar.selectRowIndexes(IndexSet(integer: Page.memory.rawValue), byExtendingSelection: false)
-        showPage(.memory)
-    }
+    @objc private func openMemorySettings() { selectPage(.memory) }
 
     private func refreshRerecognitionServices() {
         rerecognitionService.removeAllItems()
@@ -576,7 +579,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             let saved = cloudSources.contains(candidate)
             guard saved || candidate == enhancement.cloudASRSource else { continue }
             rerecognitionService.addItem(withTitle: saved ? candidate.title : "\(candidate.title)（待配置）")
-            rerecognitionService.lastItem?.representedObject = candidate.rawValue
+            rerecognitionService.lastItem?.representedObject = candidate
             if candidate == enhancement.cloudASRSource { selectedIndex = rerecognitionService.numberOfItems - 1 }
         }
         rerecognitionService.selectItem(at: selectedIndex)
@@ -631,6 +634,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             window?.makeFirstResponder(nil)
             let (profile, recognizer) = try editedProfile()
             try onSave(source, profile, recognizer, selectOnSave == source)
+            cloudDrafts[source] = nil
             if selectOnSave == source { selectOnSave = nil }
             key.stringValue = profile.key
             base.stringValue = profile.baseURL
@@ -655,12 +659,16 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             guard let sample = Bundle.main.url(forResource: "recognition-test", withExtension: "wav") else {
                 throw AudioInputError("找不到随应用附带的测试音频。")
             }
-            let samples = try LocalRecognizer.readWAV(sample.path)
+            let samplePath = sample.path
             feedback.stringValue = "正在转写示例音频…"
             testTask = Task { [weak self, weak feedback] in
                 let started = ProcessInfo.processInfo.systemUptime
                 let result: String
                 do {
+                    let samples = try await Task.detached(priority: .userInitiated) {
+                        try LocalRecognizer.readWAV(samplePath)
+                    }.value
+                    try Task.checkCancellation()
                     let text = try await recognizer(samples)
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw AudioInputError("未识别到语音。")
@@ -695,10 +703,12 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     }
 
     private func cancelTest() {
+        guard testTask != nil || !localTestMessage.isHidden else { return }
+        let hadTask = testTask != nil
         testTask?.cancel()
         testTask = nil
         localTestMessage.isHidden = true
-        updateTestControls()
+        if hadTask { updateTestControls() }
     }
 
     @objc private func chooseModelDirectory() {
@@ -720,7 +730,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     @objc private func resetModelDirectory() { changeModelDirectory(to: model.defaultDirectory) }
 
     @objc private func changeModel() {
-        let selected = LocalModel.supported[modelPicker.indexOfSelectedItem]
+        let index = modelPicker.indexOfSelectedItem
+        guard LocalModel.supported.indices.contains(index) else { return }
+        let selected = LocalModel.supported[index]
         changeLocalModel(to: selected, directory: selected.directory(in: preferences))
     }
 
@@ -765,7 +777,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
                     guard let self, self.downloadID == id, self.downloadTask?.isCancelled == false,
                           !self.verifyingDownload else { return }
                     let now = ProcessInfo.processInfo.systemUptime
-                    let bytesPerSecond = Int64(Double(self.downloadedBytes - previousBytes) / (now - sampledAt))
+                    let elapsed = now - sampledAt
+                    let delta = max(0, self.downloadedBytes - previousBytes)
+                    let rawRate = elapsed > 0 ? Double(delta) / elapsed : 0
+                    let bytesPerSecond = rawRate.isFinite && rawRate >= 0 && rawRate <= Double(Int64.max)
+                        ? Int64(rawRate) : 0
                     sampledAt = now
                     previousBytes = self.downloadedBytes
                     let rate = ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .decimal)
@@ -840,7 +856,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
         pasteMonitor = nil
         cancelTest()
-        correctionSettings.resetDrafts()
+        correctionSettings.clearFields()
         dictionarySettings.cancelEditing()
         memorySettings.resetDrafts()
         cloudDrafts.removeAll()

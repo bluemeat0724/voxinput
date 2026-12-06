@@ -140,7 +140,7 @@ private struct CodexFocus {
                 guard items.count == 1, let text = items[0].string(forType: .string), let link = CodexLink(text) else {
                     throw ProbeError("剪贴板的新内容不是 Codex 会话链接。")
                 }
-                guard stillFocused() else { throw ProbeError("复制链接时 Codex 焦点已变化，请重试。") }
+                let focused = stillFocused()
                 guard clipboard.changeCount == changed else {
                     throw ProbeError("检测到另一次剪贴板写入，请重试。")
                 }
@@ -148,6 +148,7 @@ private struct CodexFocus {
                 guard snapshot.isEmpty || clipboard.writeObjects(snapshot) else {
                     throw ProbeError("无法恢复剪贴板的原有内容。")
                 }
+                guard focused else { throw ProbeError("复制链接时 Codex 焦点已变化，请重试。") }
                 guard link.isLocal else { throw ProbeError("当前会话没有可读取的本机历史。") }
                 return link.threadId
             }
@@ -178,13 +179,14 @@ private enum Context {
 
     static func recentText(fetch: (String?) throws -> TurnPage) throws -> String {
         var cursor: String?
+        var seenCursors: Set<String> = []
         var turns: [[Message]] = []
         repeat {
             let page = try fetch(cursor)
             turns.append(contentsOf: page.data.lazy
                 .filter { $0.status == "completed" }.prefix(3 - turns.count).map(\.messages))
             if turns.count == 3 { break }
-            if let next = page.nextCursor, next == cursor {
+            if let next = page.nextCursor, !seenCursors.insert(next).inserted {
                 throw ProbeError("App Server 返回了重复的历史分页游标。")
             }
             cursor = page.nextCursor
@@ -269,11 +271,13 @@ private final class AppServer {
         let error: Failure?
     }
 
+    private static let lineLimit = 4 * 1024 * 1024
     private let process = Process()
     private let input: FileHandle
     private let output: FileHandle
     private let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
     private var incoming = Data()
+    private var readBuffer = [UInt8](repeating: 0, count: 65_536)
     private var nextId = 0
 
     init(executable: URL) throws {
@@ -320,14 +324,19 @@ private final class AppServer {
 
     private func readLine() throws -> Data {
         var scanned = incoming.startIndex
-        var bytes = [UInt8](repeating: 0, count: 65_536)
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { throw ProbeError("读取 Codex App Server 历史超时。") }
             if let end = incoming[scanned...].firstIndex(of: 10) {
                 let line = Data(incoming[..<end])
                 incoming.removeSubrange(incoming.startIndex...end)
+                guard line.count <= Self.lineLimit else {
+                    throw ProbeError("Codex App Server 返回了过长的响应行。")
+                }
                 return line
+            }
+            guard incoming.count <= Self.lineLimit else {
+                throw ProbeError("Codex App Server 返回了过长的响应行。")
             }
             scanned = incoming.endIndex
             var descriptor = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
@@ -335,10 +344,10 @@ private final class AppServer {
             if ready < 0 && errno == EINTR { continue }
             if ready == 0 { throw ProbeError("读取 Codex App Server 历史超时。") }
             guard ready > 0 else { throw ProbeError("无法读取 Codex App Server 的响应。") }
-            let count = Darwin.read(descriptor.fd, &bytes, bytes.count)
+            let count = Darwin.read(descriptor.fd, &readBuffer, readBuffer.count)
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { throw ProbeError("Codex App Server 在响应之前退出。") }
-            incoming.append(contentsOf: bytes.prefix(count))
+            incoming.append(contentsOf: readBuffer.prefix(count))
         }
     }
 }
@@ -481,6 +490,21 @@ enum CodexContextProbe {
               context.utf8.elementsEqual(expected.utf8) else {
             throw ProbeError("会话链接或最近三轮原文自检失败。")
         }
+        // Multi-page cursor cycle detection (a -> b -> a).
+        var cycleSteps = 0
+        do {
+            _ = try Context.recentText { cursor in
+                cycleSteps += 1
+                guard cycleSteps <= 5 else { throw ProbeError("多页游标环路未能及时终止。") }
+                let next = switch cursor {
+                case nil: "page-a"
+                case "page-a": "page-b"
+                default: "page-a"
+                }
+                return TurnPage(data: [], nextCursor: next)
+            }
+            throw ProbeError("多页重复游标未被拒绝。")
+        } catch let error as ProbeError where error.localizedDescription.contains("重复的历史分页游标") {}
         print("Codex context probe self-check passed.")
     }
 }

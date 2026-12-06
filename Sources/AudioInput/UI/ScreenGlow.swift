@@ -91,9 +91,7 @@ final class ScreenGlow {
         panel.setFrame(screen.frame, display: true)
         panel.ignoresMouseEvents = true
         if let view = panel.contentView as? GlowView {
-            view.edgeWidth = ScreenGlowPolicy.edgeWidth
-            view.alphaValue = 0
-            view.needsDisplay = true
+            Self.prepare(view)
         }
         panel.alphaValue = 0
         panel.orderFrontRegardless()
@@ -134,6 +132,22 @@ final class ScreenGlow {
         return panel
     }
 
+    private static func prepare(_ view: GlowView) {
+        view.edgeWidth = ScreenGlowPolicy.edgeWidth
+        view.alphaValue = 1
+        view.needsDisplay = true
+    }
+
+    static func selfCheck() throws {
+        let view = GlowView(frame: .zero)
+        view.alphaValue = 0
+        view.edgeWidth = 0
+        prepare(view)
+        guard view.alphaValue == 1, view.edgeWidth == ScreenGlowPolicy.edgeWidth else {
+            throw AudioInputError("ScreenGlow must keep its content view visible while animating panel alpha.")
+        }
+    }
+
     static func isFullscreenOrPresentation(on screen: NSScreen?) -> Bool {
         let options = NSApp.currentSystemPresentationOptions
         if options.contains(.fullScreen) || options.contains(.hideDock) && options.contains(.hideMenuBar) {
@@ -145,7 +159,7 @@ final class ScreenGlow {
         // A nearly full-frame visible area can still be normal; treat an app that
         // occupies the whole screen frame as fullscreen when the menu bar is hidden.
         return visible.height >= frame.height - 1 && visible.width >= frame.width - 1
-            && NSApp.currentSystemPresentationOptions.contains(.autoHideMenuBar)
+            && options.contains(.autoHideMenuBar)
     }
 }
 

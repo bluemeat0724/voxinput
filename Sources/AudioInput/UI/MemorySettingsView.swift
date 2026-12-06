@@ -64,8 +64,9 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
             saved = content
             self.loadError = loadError
             resetDrafts()
+        } else {
+            refreshControls()
         }
-        refreshControls()
     }
 
     func resetDrafts() {

@@ -30,37 +30,79 @@ enum InsertionConfirmation {
         case cancelled
     }
 
+    struct Baseline {
+        let valueBefore: String
+        let selection: NSRange
+        let expectedRange: NSRange
+        let prefixRange: NSRange
+        let expectedPrefix: String
+        let duplicatedValue: String?
+        let duplicatedRange: NSRange?
+        let doubledInserted: String?
+        let doubledRange: NSRange?
+
+        init?(inserted: String, valueBefore: String?, selection: NSRange?, allowPlaceholderReset: Bool) {
+            guard let valueBefore, let selection,
+                  InsertionSafety.isValidRange(selection, utf16Count: InsertionSafety.utf16Length(valueBefore)) else {
+                return nil
+            }
+            self.valueBefore = valueBefore
+            self.selection = selection
+            let insertedLength = InsertionSafety.utf16Length(inserted)
+            self.expectedRange = NSRange(location: selection.location, length: insertedLength)
+            self.prefixRange = NSRange(location: 0, length: selection.location)
+            self.expectedPrefix = InsertionSafety.text(in: valueBefore, range: prefixRange) ?? ""
+            let doubled = (allowPlaceholderReset && !inserted.isEmpty) ? inserted + inserted : nil
+            self.doubledInserted = doubled
+            self.doubledRange = doubled.map { NSRange(location: 0, length: InsertionSafety.utf16Length($0)) }
+            let duplicated = inserted.isEmpty ? nil : InsertionSafety.applyingInsertion(
+                to: valueBefore, selection: selection, inserted: inserted + inserted
+            )?.value
+            self.duplicatedValue = duplicated
+            self.duplicatedRange = duplicated.map { NSRange(location: 0, length: InsertionSafety.utf16Length($0)) }
+        }
+    }
+
     static func observe(
         inserted: String, valueBefore: String?, selection: NSRange?, sample: Sample,
         allowPlaceholderReset: Bool = false
     ) -> Observation {
+        observe(
+            inserted: inserted,
+            baseline: Baseline(inserted: inserted, valueBefore: valueBefore, selection: selection,
+                               allowPlaceholderReset: allowPlaceholderReset),
+            sample: sample,
+            allowPlaceholderReset: allowPlaceholderReset
+        )
+    }
+
+    static func observe(
+        inserted: String, baseline: Baseline?, sample: Sample,
+        allowPlaceholderReset: Bool = false
+    ) -> Observation {
         if sample.cancelled { return .cancelled }
         if !sample.sameTarget { return .focusChanged }
-        guard let valueBefore, let selection,
-              let expected = InsertionSafety.applyingInsertion(to: valueBefore, selection: selection, inserted: inserted) else {
-            return .unreadable
-        }
+        guard let baseline else { return .unreadable }
         guard let value = sample.value else { return .unreadable }
-        let duplicated = InsertionSafety.applyingInsertion(
-            to: valueBefore, selection: selection, inserted: inserted + inserted
-        )
-        if value == duplicated?.value { return .diverged }
-        if allowPlaceholderReset, !inserted.isEmpty, value == inserted + inserted {
+        if let duplicated = baseline.duplicatedValue, let range = baseline.duplicatedRange,
+           InsertionSafety.canReplace(original: duplicated, in: value, range: range) {
             return .diverged
         }
-        let prefixRange = NSRange(location: 0, length: selection.location)
-        let prefixMatches = InsertionSafety.text(in: value, range: prefixRange)
-            == InsertionSafety.text(in: valueBefore, range: prefixRange)
-        if prefixMatches, InsertionSafety.canReplace(original: inserted, in: value, range: expected.range) {
-            return .confirmed(expected.range)
+        if let doubled = baseline.doubledInserted, let range = baseline.doubledRange,
+           InsertionSafety.canReplace(original: doubled, in: value, range: range) {
+            return .diverged
         }
-        if value == valueBefore { return .unchanged }
+        if value == baseline.valueBefore { return .unchanged }
+        let prefixMatches = InsertionSafety.text(in: value, range: baseline.prefixRange) == baseline.expectedPrefix
+        if prefixMatches, InsertionSafety.canReplace(original: inserted, in: value, range: baseline.expectedRange) {
+            return .confirmed(baseline.expectedRange)
+        }
         // Rich-text editors (such as Quill's CSS ::before placeholder) can expose
         // placeholder text in AXValue with a collapsed caret after it, then drop the
         // placeholder on first paste so the field holds only `inserted` from 0.
-        if allowPlaceholderReset, !inserted.isEmpty, selection.length == 0, selection.location > 0,
+        if allowPlaceholderReset, !inserted.isEmpty, baseline.selection.length == 0, baseline.selection.location > 0,
            value == inserted {
-            let insertedLength = InsertionSafety.utf16Length(inserted)
+            let insertedLength = baseline.expectedRange.length
             if sample.selection == NSRange(location: insertedLength, length: 0) {
                 return .confirmed(NSRange(location: 0, length: insertedLength))
             }
@@ -73,8 +115,7 @@ enum InsertionConfirmation {
         if observations.contains(.focusChanged) { return .unverified(.focusChanged) }
         if case .confirmed(let range) = observations.last { return .confirmed(range) }
         if observations.contains(.diverged) { return .unverified(.valueDiverged) }
-        if hadBaseline, observations.contains(.unchanged),
-           !observations.contains(.diverged) {
+        if hadBaseline, observations.contains(.unchanged) {
             if observations.last == .unreadable {
                 return .submitted(.confirmationTimeout)
             }
@@ -105,10 +146,11 @@ enum InsertionConfirmation {
         let start = now()
         var held = false
         var observations: [Observation] = []
-        let hadBaseline: Bool = {
-            guard let valueBefore, let selection else { return false }
-            return InsertionSafety.applyingInsertion(to: valueBefore, selection: selection, inserted: inserted) != nil
-        }()
+        let baseline = Baseline(
+            inserted: inserted, valueBefore: valueBefore, selection: selection,
+            allowPlaceholderReset: allowPlaceholderReset
+        )
+        let hadBaseline = baseline != nil
 
         func releaseClipboard() async {
             guard !held else { return }
@@ -125,7 +167,7 @@ enum InsertionConfirmation {
                 return .cancelled
             }
             let observation = observe(
-                inserted: inserted, valueBefore: valueBefore, selection: selection,
+                inserted: inserted, baseline: baseline,
                 sample: sample(), allowPlaceholderReset: allowPlaceholderReset
             )
             observations.append(observation)
@@ -176,6 +218,40 @@ enum InsertionConfirmation {
             observe(inserted: inserted, valueBefore: before, selection: selection,
                     sample: Sample(sameTarget: true, value: "你好🎉🎉世界")),
             .diverged, "Two copies must not authorize replacing only the first copy."
+        )
+        try expect(
+            observe(inserted: inserted, valueBefore: before, selection: selection,
+                    sample: Sample(sameTarget: true, value: "你好🎉🎉世界！")),
+            .diverged, "Two copies followed by a trailing suffix change must still be rejected as diverged."
+        )
+        // Unchanged text that already starts with the inserted string at the caret must stay unchanged,
+        // while an actual single insertion before that same prefix still confirms.
+        try expect(
+            observe(inserted: "你好", valueBefore: before, selection: NSRange(location: 0, length: 0),
+                    sample: Sample(sameTarget: true, value: before)),
+            .unchanged, "Existing text matching the inserted string at the caret must not confirm an unapplied paste."
+        )
+        try expect(
+            observe(inserted: "你好", valueBefore: before, selection: NSRange(location: 0, length: 0),
+                    sample: Sample(sameTarget: true, value: "你好" + before)),
+            .confirmed(NSRange(location: 0, length: 2)),
+            "A single insertion immediately before identical existing text should still confirm."
+        )
+        try expect(
+            observe(inserted: "你好", valueBefore: "世界", selection: NSRange(location: 0, length: 0),
+                    sample: Sample(sameTarget: true, value: "你好世界！")),
+            .confirmed(NSRange(location: 0, length: 2)),
+            "A single insertion with a later trailing suffix change should still confirm."
+        )
+        try expect(
+            observe(inserted: "你好", valueBefore: "世界", selection: NSRange(location: 0, length: 0),
+                    sample: Sample(sameTarget: true, value: "你好你好世界！")),
+            .diverged, "A duplicated insertion with a later trailing suffix change must be rejected as diverged."
+        )
+        try expect(
+            observe(inserted: "你好", valueBefore: "请输入", selection: NSRange(location: 3, length: 0),
+                    sample: Sample(sameTarget: true, value: "你好你好！"), allowPlaceholderReset: true),
+            .diverged, "A duplicated placeholder-reset insertion with a trailing suffix change must be rejected."
         )
 
         // Delayed accessibility readback becomes confirmable.

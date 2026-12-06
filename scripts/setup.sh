@@ -6,11 +6,17 @@ mkdir -p "$vendor/include"
 release=sherpa-onnx-v2.0.1-osx-arm64-static-no-tts-lib
 model=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
 
+part_file=""
+trap 'if [ -n "$part_file" ]; then rm -f "$part_file"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
 download() {
     if [ ! -f "$2" ]; then
-        curl --fail --location --retry 2 --output "$2.part" "$1"
-        printf '%s  %s\n' "$3" "$2.part" | shasum -a 256 -c -
-        mv "$2.part" "$2"
+        part_file="$2.part"
+        curl --proto '=https' --tlsv1.2 --fail --location --retry 2 --output "$part_file" "$1"
+        printf '%s  %s\n' "$3" "$part_file" | shasum -a 256 -c -
+        mv "$part_file" "$2"
+        part_file=""
     else
         printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c -
     fi

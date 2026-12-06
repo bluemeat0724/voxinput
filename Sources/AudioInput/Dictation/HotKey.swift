@@ -223,7 +223,9 @@ final class HotKey {
             return
         }
         guard type == .flagsChanged else {
-            interruptCommandGesture()
+            if commandGesture.pending != nil || holdDelay != nil || commandRecording {
+                interruptCommandGesture()
+            }
             return
         }
         let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))

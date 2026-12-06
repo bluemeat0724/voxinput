@@ -1,5 +1,4 @@
 import Foundation
-import Yams
 
 struct CorrectionProvider: Codable, Equatable, Identifiable {
     enum Kind: String, Codable, CaseIterable {
@@ -59,21 +58,27 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
         let thinking: Thinking
 
         static let bundled: Result<[String: Self], Error> = Result {
+            let resources = Bundle.main.executableURL?.deletingLastPathComponent()
+                .appendingPathComponent("VoxInput_VoxInput.bundle")
+            let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : resources.flatMap(Bundle.init(url:))
+            return try load(from: bundle?.url(forResource: "correction-models", withExtension: "json"))
+        }
+
+        static func load(from url: URL?) throws -> [String: Self] {
             do {
-                let resources = Bundle.main.executableURL?.deletingLastPathComponent()
-                    .appendingPathComponent("VoxInput_VoxInput.bundle")
-                let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : resources.flatMap(Bundle.init(url:))
-                guard let url = bundle?.url(forResource: "correction-models", withExtension: "yaml") else {
+                guard let url else {
                     throw AudioInputError("缺少纠错模型预设。")
                 }
                 return try decode(Data(contentsOf: url))
+            } catch let error as AudioInputError {
+                throw error
             } catch {
                 throw AudioInputError("无法加载纠错模型预设。请重新安装 VoxInput。")
             }
         }
 
-        static func decode(_ yaml: Data) throws -> [String: Self] {
-            let presets = try YAMLDecoder().decode([String: Self].self, from: yaml)
+        static func decode(_ json: Data) throws -> [String: Self] {
+            let presets = try JSONDecoder().decode([String: Self].self, from: json)
             guard Set(presets.keys) == Set(Kind.supported.map(\.rawValue)),
                   Kind.supported.allSatisfy({ kind in
                       guard let preset = presets[kind.rawValue] else { return false }
@@ -108,6 +113,10 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
     }
 
     func validated() throws -> Self {
+        try validatedWithEndpoint().provider
+    }
+
+    func validatedWithEndpoint() throws -> (provider: Self, preset: Preset, endpoint: URL) {
         var provider = self
         provider.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         provider.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -120,12 +129,16 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
         guard !provider.key.isEmpty, provider.key.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw AudioInputError("请输入有效的 API Key。")
         }
-        _ = try provider.endpoint()
-        return provider
+        let preset = try provider.preset
+        let endpoint = try provider.endpoint(preset: preset)
+        return (provider, preset, endpoint)
     }
 
     func endpoint() throws -> URL {
-        let preset = try self.preset
+        try endpoint(preset: try self.preset)
+    }
+
+    private func endpoint(preset: Preset) throws -> URL {
         guard var parts = URLComponents(string: baseURL), parts.scheme?.lowercased() == "https",
               let host = parts.host?.lowercased(), !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
@@ -145,13 +158,9 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
                 throw AudioInputError("DeepSeek 预设使用官方文本接口地址。")
             }
         case .tokenPlan, .payAsYouGo:
-            let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-            let workspace = labels.count == 5 && labels.suffix(3).elementsEqual(["maas", "aliyuncs", "com"])
-            let tokenHost = host == Configuration.Source.planHost || (workspace && labels.first == "token-plan")
-            let payHost = ["maas.qianwenaiapi.com", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"].contains(host)
-                || (workspace && !["token-plan", "coding", "coding-intl"].contains(labels[0]))
             let isTokenPlan = kind == .tokenPlan
-            guard path == "/compatible-mode/v1", isTokenPlan ? tokenHost : payHost,
+            guard path == "/compatible-mode/v1",
+                  Configuration.Source.isOfficialQwenHost(host, isPlan: isTokenPlan),
                   key.hasPrefix("sk-"), key.hasPrefix("sk-sp-") == isTokenPlan else {
                 throw AudioInputError("请使用与\(kind.title)匹配的 API Key 和文本接口 Base URL。")
             }
@@ -176,11 +185,21 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
         return try validated(read(from: file).filter { $0.kind != .custom })
     }
 
+    static let fileLimit = 128 * 1024
+
     private static func read(from file: URL) throws -> [Self] {
         do {
-            return try JSONDecoder().decode([Self].self, from: Data(contentsOf: file))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            let reader = try FileHandle(forReadingFrom: file)
+            defer { try? reader.close() }
+            let data = try reader.read(upToCount: fileLimit + 1) ?? Data()
+            guard data.count <= fileLimit else {
+                throw AudioInputError("纠错服务商配置超过大小上限。请备份或清理 \(file.lastPathComponent) 后重新打开设置。")
+            }
+            return try JSONDecoder().decode([Self].self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return []
+        } catch let error as AudioInputError {
+            throw error
         } catch {
             throw AudioInputError("无法读取纠错服务商配置。请检查文件后重新打开设置。")
         }
@@ -189,7 +208,13 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
     static func save(_ providers: [Self], to file: URL = Self.file) throws -> [Self] {
         let providers = try validated(providers)
         let archived = try read(from: file).filter { $0.kind == .custom }
-        do { try Configuration.saveProfile(providers + archived, at: file) }
+        let data: Data
+        do { data = try JSONEncoder().encode(providers + archived) }
+        catch { throw AudioInputError("无法保存纠错服务商配置。请检查配置目录的权限和可用空间。") }
+        guard data.count <= fileLimit else {
+            throw AudioInputError("纠错服务商配置超过大小上限。")
+        }
+        do { try Configuration.saveProfile(data, at: file) }
         catch { throw AudioInputError("无法保存纠错服务商配置。请检查配置目录的权限和可用空间。") }
         return providers
     }

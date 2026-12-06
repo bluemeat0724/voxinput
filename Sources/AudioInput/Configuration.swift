@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 
@@ -22,6 +23,23 @@ struct Configuration {
 
         static let planHost = "token-plan.maas.qianwenaiapi.com"
 
+        static func isOfficialQwenHost(_ host: String, isPlan: Bool) -> Bool {
+            let host = host.lowercased()
+            let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+            let validLabel: (Substring) -> Bool = { label in
+                !label.isEmpty && label.first != "-" && label.last != "-"
+                    && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+            }
+            let workspace = labels.count == 5
+                && labels.suffix(3).elementsEqual(["maas", "aliyuncs", "com"])
+                && validLabel(labels[0]) && validLabel(labels[1])
+            if isPlan {
+                return host == Self.planHost || (workspace && labels[0] == "token-plan")
+            }
+            return ["maas.qianwenaiapi.com", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"].contains(host)
+                || (workspace && !["token-plan", "coding", "coding-intl"].contains(labels[0]))
+        }
+
         var defaultBaseURL: String {
             if self == .deepSeek { return "https://api.deepseek.com" }
             if self == .gemini { return Configuration.geminiBaseURL }
@@ -44,9 +62,16 @@ struct Configuration {
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let staging = directory.appendingPathComponent(UUID().uuidString)
         defer { try? files.removeItem(at: staging) }
-        try data.write(to: staging, options: .withoutOverwriting)
-        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
-        guard rename(staging.path, destination.path) == 0 else { throw POSIXError(.EIO) }
+        let fd = open(staging.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(staging.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     static func saveProfile<T: Encodable>(_ profile: T, at destination: URL) throws {
@@ -163,25 +188,78 @@ struct CloudProfile: Codable {
         }
     }
 
-    static func load(_ source: Configuration.Source) throws -> Self? {
+    static let fileLimit = 16 * 1024
+
+    static func load(_ source: Configuration.Source, in directory: URL = Self.directory) throws -> Self? {
         do {
-            let data = try Data(contentsOf: directory.appendingPathComponent(source.rawValue + ".json"))
+            let reader = try FileHandle(forReadingFrom: directory.appendingPathComponent(source.rawValue + ".json"))
+            defer { try? reader.close() }
+            let data = try reader.read(upToCount: fileLimit + 1) ?? Data()
+            guard data.count <= fileLimit else {
+                throw AudioInputError("\(source.title)配置文件超过大小上限。请在设置的「语音识别」中重新保存。")
+            }
             return try JSONDecoder().decode(Self.self, from: data)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            guard directory == Self.directory else { return nil }
             // Existing installations can copy their previous profile on first use.
             guard let profile = legacyProfile(source) else { return nil }
-            try profile.save(source)
+            try profile.save(source, in: directory)
             return profile
+        } catch let error as AudioInputError {
+            throw error
         } catch {
             throw AudioInputError("无法读取\(source.title)配置。请在设置的「语音识别」中重新保存。")
         }
     }
 
-    func save(_ source: Configuration.Source) throws {
+    func save(_ source: Configuration.Source, in directory: URL = Self.directory) throws {
+        let data: Data
         do {
-            try Configuration.saveProfile(self, at: Self.directory.appendingPathComponent(source.rawValue + ".json"))
+            data = try JSONEncoder().encode(self)
         } catch {
             throw AudioInputError("无法保存\(source.title)配置。请检查配置目录的写入权限和可用空间。")
+        }
+        guard data.count <= Self.fileLimit else {
+            throw AudioInputError("\(source.title)配置超过大小上限。")
+        }
+        do {
+            try Configuration.saveProfile(data, at: directory.appendingPathComponent(source.rawValue + ".json"))
+        } catch {
+            throw AudioInputError("无法保存\(source.title)配置。请检查配置目录的写入权限和可用空间。")
+        }
+    }
+
+    static func selfCheck() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let baseURL = Configuration.Source.deepSeek.defaultBaseURL
+        let emptySize = try JSONEncoder().encode(CloudProfile(key: "", baseURL: baseURL)).count
+        let exact = CloudProfile(key: String(repeating: "k", count: fileLimit - emptySize), baseURL: baseURL)
+        guard try JSONEncoder().encode(exact).count == fileLimit else {
+            throw AudioInputError("Cloud profile boundary fixture did not match the exact byte limit.")
+        }
+        try exact.save(.deepSeek, in: directory)
+        guard let loaded = try load(.deepSeek, in: directory), loaded.key == exact.key, loaded.baseURL == exact.baseURL else {
+            throw AudioInputError("A cloud profile at the exact size limit should save and reload.")
+        }
+        let oversized = CloudProfile(key: exact.key + "x", baseURL: baseURL)
+        do {
+            try oversized.save(.deepSeek, in: directory)
+            throw AudioInputError("An oversized cloud profile must be rejected before writing.")
+        } catch let error as AudioInputError where error.message.contains("超过大小上限") {}
+        guard let preserved = try load(.deepSeek, in: directory), preserved.key == exact.key else {
+            throw AudioInputError("Rejecting an oversized cloud profile must preserve the existing file.")
+        }
+        let file = directory.appendingPathComponent(Configuration.Source.deepSeek.rawValue + ".json")
+        try Data(repeating: UInt8(ascii: " "), count: fileLimit + 1).write(to: file)
+        do {
+            _ = try load(.deepSeek, in: directory)
+            throw AudioInputError("An existing oversized cloud profile must fail to load.")
+        } catch let error as AudioInputError where error.message.contains("超过大小上限") {}
+        let recovered = CloudProfile(key: "sk-recovered", baseURL: baseURL)
+        try recovered.save(.deepSeek, in: directory)
+        guard let afterRecovery = try load(.deepSeek, in: directory), afterRecovery.key == recovered.key else {
+            throw AudioInputError("Saving a valid cloud profile should overwrite and recover an oversized file.")
         }
     }
 

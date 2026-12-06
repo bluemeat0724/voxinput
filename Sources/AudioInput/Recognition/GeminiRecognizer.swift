@@ -16,6 +16,8 @@ struct GeminiRecognizer {
         let steps: [Step]?
     }
 
+    private static let endpoint = URL(string: Configuration.geminiBaseURL + "/interactions")!
+
     private let key: String
     private let model: String
     private let session: URLSession
@@ -30,10 +32,7 @@ struct GeminiRecognizer {
         }
         self.key = key
         self.model = model
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 30
-        self.session = session ?? URLSession(configuration: configuration)
+        self.session = session ?? .cloud30s
     }
 
     func recognize(_ samples: [Float]) async throws -> String {
@@ -48,7 +47,7 @@ struct GeminiRecognizer {
             "store": false,
             "generation_config": ["transcription_config": ["mode": ["type": "verbatim"]]],
         ]
-        var request = URLRequest(url: URL(string: Configuration.geminiBaseURL + "/interactions")!)
+        var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -56,28 +55,21 @@ struct GeminiRecognizer {
 
         let data: Data
         do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirect())
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse else {
-                throw AudioInputError("Gemini ASR 返回了无效的响应。")
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                let hint = switch http.statusCode {
-                case 400, 404: "请检查音频格式和模型 ID。"
-                case 401, 403: "请检查 API Key 和模型访问权限。"
-                case 429: "请检查用量配额或稍后重试。"
-                default: "请检查服务状态后重试。"
+            (data, _) = try await session.boundedBytes(
+                for: request, limit: 128 * 1024,
+                oversizedMessage: "Gemini 转写响应超过大小上限。",
+                invalidResponseMessage: "Gemini ASR 返回了无效的响应。"
+            ) { http in
+                guard (200..<300).contains(http.statusCode) else {
+                    let hint = switch http.statusCode {
+                    case 400, 404: "请检查音频格式和模型 ID。"
+                    case 401, 403: "请检查 API Key 和模型访问权限。"
+                    case 429: "请检查用量配额或稍后重试。"
+                    default: "请检查服务状态后重试。"
+                    }
+                    throw AudioInputError("Gemini 转写失败（HTTP \(http.statusCode)）。\(hint)")
                 }
-                throw AudioInputError("Gemini 转写失败（HTTP \(http.statusCode)）。\(hint)")
             }
-            let limit = 128 * 1024
-            guard response.expectedContentLength <= limit else { throw AudioInputError("Gemini 转写响应超过大小上限。") }
-            var collected = Data()
-            for try await byte in bytes {
-                guard collected.count < limit else { throw AudioInputError("Gemini 转写响应超过大小上限。") }
-                collected.append(byte)
-            }
-            data = collected
         } catch let error as URLError {
             try Task.checkCancellation()
             if error.code == .timedOut { throw AudioInputError("Gemini ASR 请求超时。") }

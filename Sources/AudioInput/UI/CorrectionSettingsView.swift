@@ -37,7 +37,7 @@ final class CorrectionSettingsView: NSStackView {
         for kind in CorrectionProvider.Kind.supported {
             let item = NSMenuItem(title: kind.title, action: #selector(addProvider(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = kind.rawValue
+            item.representedObject = kind
             add.menu?.addItem(item)
         }
         remove.setAccessibilityLabel("移除当前纠错服务商")
@@ -95,8 +95,9 @@ final class CorrectionSettingsView: NSStackView {
             self.loadError = loadError
             message.stringValue = loadError ?? ""
             refreshProviders()
+        } else {
+            refreshControls()
         }
-        refreshControls()
     }
 
     func resetDrafts() {
@@ -104,6 +105,15 @@ final class CorrectionSettingsView: NSStackView {
         drafts = saved
         message.stringValue = loadError ?? ""
         refreshProviders()
+    }
+
+    func clearFields() {
+        cancelTest()
+        drafts = saved
+        name.stringValue = ""
+        base.stringValue = ""
+        key.stringValue = ""
+        message.stringValue = ""
     }
 
     func cancelTest() {
@@ -136,7 +146,7 @@ final class CorrectionSettingsView: NSStackView {
     }
 
     @objc private func addProvider(_ item: NSMenuItem) {
-        guard let raw = item.representedObject as? String, let kind = CorrectionProvider.Kind(rawValue: raw) else { return }
+        guard let kind = item.representedObject as? CorrectionProvider.Kind else { return }
         keepDraft()
         cancelTest()
         let added = CorrectionProvider(kind: kind, name: kind.title, baseURL: kind.defaultBaseURL)
@@ -173,6 +183,7 @@ final class CorrectionSettingsView: NSStackView {
     }
 
     @objc private func testCorrection() {
+        guard testTask == nil else { return }
         keepDraft()
         guard let selectedIndex else { return }
         do {
