@@ -45,7 +45,13 @@ enum InsertionConfirmation {
             to: valueBefore, selection: selection, inserted: inserted + inserted
         )
         if value == duplicated?.value { return .diverged }
-        if InsertionSafety.canReplace(original: inserted, in: value, range: expected.range) {
+        if allowPlaceholderReset, !inserted.isEmpty, value == inserted + inserted {
+            return .diverged
+        }
+        let prefixRange = NSRange(location: 0, length: selection.location)
+        let prefixMatches = InsertionSafety.text(in: value, range: prefixRange)
+            == InsertionSafety.text(in: valueBefore, range: prefixRange)
+        if prefixMatches, InsertionSafety.canReplace(original: inserted, in: value, range: expected.range) {
             return .confirmed(expected.range)
         }
         if value == valueBefore { return .unchanged }
@@ -406,6 +412,47 @@ enum InsertionConfirmation {
             ),
             .diverged,
             "Duplicated paste into a placeholder field must stay diverged."
+        )
+        // Equal-length placeholder + duplicate paste (e.g. 5-char placeholder replaced by 5+5 duplicate)
+        // must not match the second copy at expected.range.
+        for allowReset in [false, true] {
+            try expect(
+                observe(
+                    inserted: "你好世界呀", valueBefore: "请开始说话", selection: NSRange(location: 5, length: 0),
+                    sample: Sample(sameTarget: true, value: "你好世界呀你好世界呀", selection: NSRange(location: 10, length: 0)),
+                    allowPlaceholderReset: allowReset
+                ),
+                .diverged,
+                "Equal-length placeholder disappearing with a duplicate paste must stay diverged."
+            )
+        }
+        try expect(
+            observe(
+                inserted: "你好世界呀", valueBefore: "你好世界呀", selection: NSRange(location: 5, length: 0),
+                sample: Sample(sameTarget: true, value: "你好世界呀你好世界呀", selection: NSRange(location: 10, length: 0)),
+                allowPlaceholderReset: true
+            ),
+            .diverged,
+            "A placeholder whose text equals the transcript must still reject a duplicate paste."
+        )
+        try expect(
+            observe(
+                inserted: "你好世界呀", valueBefore: "你好世界呀", selection: NSRange(location: 5, length: 0),
+                sample: Sample(sameTarget: true, value: "你好世界呀你好世界呀", selection: NSRange(location: 10, length: 0)),
+                allowPlaceholderReset: false
+            ),
+            .confirmed(NSRange(location: 5, length: 5)),
+            "Intentionally pasting the same phrase after a real draft should still confirm."
+        )
+        // Normal draft overwritten to only the pasted text (no pre-write placeholder evidence) must stay diverged.
+        try expect(
+            observe(
+                inserted: "新听写", valueBefore: "保留这段草稿", selection: NSRange(location: 2, length: 0),
+                sample: Sample(sameTarget: true, value: "新听写", selection: NSRange(location: 3, length: 0)),
+                allowPlaceholderReset: false
+            ),
+            .diverged,
+            "A normal draft wiped to only the pasted text must not be confirmed."
         )
         try expect(
             observe(

@@ -46,13 +46,25 @@ struct TextInserter {
         guard let paste = pasteAction(for: app, pid: pid) else {
             throw AudioInputError("无法提交粘贴。请检查辅助功能权限。")
         }
-        let (valueBefore, selection) = try await Self.readInsertionBaseline {
+        let (valueBefore, selection, hasPlaceholderBaseline) = try await Self.readInsertionBaseline {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let current = element(kAXFocusedUIElementAttribute, of: app),
                   CFEqual(focus, current), isEditable(current) else {
                 throw AudioInputError("The input focus changed before insertion.")
             }
-            return (stringAttribute(kAXValueAttribute, of: field), selectedRange(of: field))
+            let value = stringAttribute(kAXValueAttribute, of: field)
+            let range = selectedRange(of: field)
+            let isPlaceholder = Self.hasPlaceholderBaseline(
+                valueBefore: value, selection: range,
+                placeholder: { self.stringAttribute(kAXPlaceholderValueAttribute, of: field) },
+                domClasses: {
+                    let fieldClasses = self.attribute("AXDOMClassList", of: field) as? [String] ?? []
+                    if CFEqual(current, field) { return fieldClasses }
+                    let focusClasses = self.attribute("AXDOMClassList", of: current) as? [String] ?? []
+                    return fieldClasses + focusClasses
+                }
+            )
+            return (value, range, isPlaceholder)
         }
         try Task.checkCancellation()
         guard pasteboard.changeCount == originalChange else {
@@ -62,6 +74,9 @@ struct TextInserter {
         guard staged else {
             Self.restoreClipboard(snapshot, to: pasteboard, ifChangeCountIs: ownedChange)
             throw AudioInputError("Could not write to the clipboard.")
+        }
+        guard pasteboard.changeCount == ownedChange else {
+            throw AudioInputError("The clipboard changed before insertion.")
         }
         let sent = paste.send()
         log.info("Paste: path=\(paste.path, privacy: .public) target=\(pid, privacy: .public) accepted=\(sent, privacy: .public)")
@@ -76,10 +91,10 @@ struct TextInserter {
         }
         // Paste has no delivery acknowledgment. Poll accessibility evidence up to a
         // bound instead of waiting one fixed interval and deciding once.
-        let placeholderResetText = (selection?.length == 0 && (selection?.location ?? 0) > 0) ? text : nil
+        let placeholderResetText = hasPlaceholderBaseline ? text : nil
         let conclusion = await InsertionConfirmation.confirm(
             inserted: text, valueBefore: valueBefore, selection: selection,
-            allowPlaceholderReset: true,
+            allowPlaceholderReset: hasPlaceholderBaseline,
             sample: { [self] in
                 self.confirmationSample(
                     pid: pid, focus: focus, field: field, app: app,
@@ -97,8 +112,8 @@ struct TextInserter {
     }
 
     private static func readInsertionBaseline(
-        _ sample: () throws -> (value: String?, selection: NSRange?)
-    ) async throws -> (value: String?, selection: NSRange?) {
+        _ sample: () throws -> (value: String?, selection: NSRange?, hasPlaceholderBaseline: Bool)
+    ) async throws -> (value: String?, selection: NSRange?, hasPlaceholderBaseline: Bool) {
         let first = try sample()
         if let value = first.value, let selection = first.selection,
            InsertionSafety.isValidRange(selection, utf16Count: value.utf16.count) {
@@ -106,6 +121,22 @@ struct TextInserter {
         }
         try await Task.sleep(for: .seconds(InsertionConfirmation.interval))
         return try sample()
+    }
+
+    private static func hasPlaceholderBaseline(
+        valueBefore: String?, selection: NSRange?,
+        placeholder: () -> String?, domClasses: () -> [String]
+    ) -> Bool {
+        guard let valueBefore, let selection,
+              selection.length == 0, selection.location > 0 else { return false }
+        let trimmedBefore = valueBefore.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedBefore.isEmpty { return true }
+        if let placeholder = placeholder() {
+            let trimmedPlaceholder = placeholder.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedPlaceholder.isEmpty, trimmedBefore == trimmedPlaceholder { return true }
+        }
+        let emptyClasses: Set<String> = ["ql-blank", "is-editor-empty", "is-empty"]
+        return domClasses().contains { emptyClasses.contains($0) }
     }
 
     func replace(
@@ -305,7 +336,7 @@ struct TextInserter {
     ) -> (staged: Bool, ownedChange: Int) {
         let clearedChange = pasteboard.clearContents()
         let staged = write(pasteboard, text)
-        return (staged, staged ? pasteboard.changeCount : clearedChange)
+        return (staged, clearedChange)
     }
 
     private static func restoreClipboard(
@@ -381,10 +412,22 @@ struct TextInserter {
         var reads = 0
         let baseline = try await readInsertionBaseline {
             reads += 1
-            return (reads == 1 ? nil : "原文", caret)
+            return (reads == 1 ? nil : "原文", caret, false)
         }
-        guard baseline.value == "原文", baseline.selection == caret, reads == 2 else {
+        guard baseline.value == "原文", baseline.selection == caret, !baseline.hasPlaceholderBaseline, reads == 2 else {
             throw AudioInputError("An unreadable insertion baseline should be sampled once more before pasting.")
+        }
+
+        // Pre-write placeholder evidence must distinguish empty rich-text placeholders from real drafts.
+        guard hasPlaceholderBaseline(valueBefore: "问问 Gemini\n", selection: NSRange(location: 9, length: 0),
+                                     placeholder: { nil }, domClasses: { ["ql-editor", "ql-blank"] }),
+              hasPlaceholderBaseline(valueBefore: "请输入内容", selection: NSRange(location: 5, length: 0),
+                                     placeholder: { "请输入内容" }, domClasses: { [] }),
+              hasPlaceholderBaseline(valueBefore: "\n", selection: NSRange(location: 1, length: 0),
+                                     placeholder: { nil }, domClasses: { [] }),
+              !hasPlaceholderBaseline(valueBefore: "保留这段草稿", selection: NSRange(location: 2, length: 0),
+                                      placeholder: { "问问 Gemini" }, domClasses: { ["ql-editor"] }) else {
+            throw AudioInputError("Placeholder baseline evidence misclassified a placeholder or real draft.")
         }
 
         let input: [String: Any] = [kAXRoleAttribute: kAXTextAreaRole, "ChromeAXNodeId": 1]
@@ -438,13 +481,35 @@ struct TextInserter {
             throw AudioInputError("Failed clipboard staging without external changes did not restore the snapshot.")
         }
 
-        // Successful staging must restore when unchanged, and preserve external writes when changed.
+        // Successful staging followed immediately by an external write before stageClipboard returns
+        // must still recognize ownership loss and preserve the external write.
+        try copy("旧内容", to: pasteboard)
+        guard let preservedRaceOnSuccess = snapshotClipboard(from: pasteboard) else {
+            throw AudioInputError("Could not snapshot clipboard for post-write race check.")
+        }
+        let externalAfterWrite = stageClipboard("临时文本", on: pasteboard) { board, value in
+            let ok = board.setString(value, forType: .string)
+            board.clearContents()
+            _ = board.setString("用户刚复制", forType: .string)
+            return ok
+        }
+        restoreClipboard(preservedRaceOnSuccess, to: pasteboard, ifChangeCountIs: externalAfterWrite.ownedChange)
+        guard externalAfterWrite.staged,
+              pasteboard.changeCount != externalAfterWrite.ownedChange,
+              pasteboard.string(forType: .string) == "用户刚复制" else {
+            throw AudioInputError("Successful staging raced by an external clipboard write must not claim the external version.")
+        }
+
+        // Successful staging must keep the cleared generation when unchanged, restore it,
+        // and preserve external writes when changed later.
+        try copy("旧内容", to: pasteboard)
         guard let preservedSuccess = snapshotClipboard(from: pasteboard) else {
             throw AudioInputError("Could not snapshot clipboard for success restore check.")
         }
         let stagedOK = stageClipboard("临时文本", on: pasteboard)
-        guard stagedOK.staged, pasteboard.string(forType: .string) == "临时文本" else {
-            throw AudioInputError("Clipboard staging did not write the temporary text.")
+        guard stagedOK.staged, pasteboard.changeCount == stagedOK.ownedChange,
+              pasteboard.string(forType: .string) == "临时文本" else {
+            throw AudioInputError("Clipboard staging did not keep its cleared changeCount or write the temporary text.")
         }
         restoreClipboard(preservedSuccess, to: pasteboard, ifChangeCountIs: stagedOK.ownedChange)
         guard pasteboard.string(forType: .string) == "旧内容" else {

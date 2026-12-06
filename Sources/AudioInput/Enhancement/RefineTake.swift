@@ -242,8 +242,11 @@ final class RefineTakeStore {
             fakeNow += 120
             secondSleep.resume()
             await expiryTask.value
-            guard timedStore.current() == nil, timedStore.isValid(lease), timedChanges == 2 else {
-                throw AudioInputError("Expiry timer did not drop the take or keep the active refine lease.")
+            guard timedChanges == 2, timedStore.take == nil else {
+                throw AudioInputError("Expiry timer itself did not prune the take or publish availability change.")
+            }
+            guard timedStore.current() == nil, timedStore.begin() == nil, timedStore.isValid(lease) else {
+                throw AudioInputError("Expiry timer did not block new refines or keep the active refine lease.")
             }
 
             // 2. Stale expiry task waking right as a replacement take is recorded must not expire the replacement.
