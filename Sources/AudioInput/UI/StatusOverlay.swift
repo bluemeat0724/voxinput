@@ -159,7 +159,6 @@ enum StatusOverlayLayout {
 final class StatusOverlay: NSObject {
     static let centerXKey = "overlayRelativeX"
     static let centerYKey = "overlayRelativeY"
-    static let displayIDKey = "overlayDisplayID"
 
     var onClose: (() -> Void)?
     var onCopy: (() -> Void)?
@@ -193,7 +192,7 @@ final class StatusOverlay: NSObject {
         let panel = installedPanel()
         apply(snapshot)
         applyBackgroundTransparency()
-        reposition(preferred: screen, preserveCustom: true)
+        reposition(preferred: screen)
         panel.ignoresMouseEvents = false
         panel.orderFrontRegardless()
     }
@@ -208,7 +207,7 @@ final class StatusOverlay: NSObject {
         durationLabel.isHidden = text == nil || text?.isEmpty == true
         stack.layoutSubtreeIfNeeded()
         if let panel, panel.isVisible {
-            reposition(preferred: panel.screen, preserveCustom: true)
+            reposition(preferred: panel.screen)
         }
     }
 
@@ -240,34 +239,21 @@ final class StatusOverlay: NSObject {
         effect?.alphaValue = StatusOverlayLayout.backgroundAlpha(reduceTransparency: reduce)
     }
 
-    private func reposition(preferred: NSScreen?, preserveCustom: Bool) {
+    private func reposition(preferred: NSScreen?) {
         guard let panel else { return }
         let size = panel.contentView?.fittingSize ?? StatusOverlayLayout.capsuleSize
         let preferredScreen = preferred ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let preferredVisible = preferredScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        let custom = preserveCustom ? storedRelativeCenter(preferred: preferredScreen) : nil
-        let visible = custom?.visible ?? preferredVisible
-        panel.setFrame(StatusOverlayLayout.frame(for: size, in: visible, relativeCenter: custom?.relative), display: true)
+        let visible = preferredScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        panel.setFrame(StatusOverlayLayout.frame(for: size, in: visible, relativeCenter: storedRelativeCenter()), display: true)
     }
 
-    private func storedRelativeCenter(preferred: NSScreen?) -> (relative: CGPoint, visible: NSRect)? {
+    private func storedRelativeCenter() -> CGPoint? {
         guard preferences.object(forKey: Self.centerXKey) != nil,
               preferences.object(forKey: Self.centerYKey) != nil else { return nil }
-        let relative = CGPoint(
+        return CGPoint(
             x: preferences.double(forKey: Self.centerXKey),
             y: preferences.double(forKey: Self.centerYKey)
         )
-        if let storedID = preferences.object(forKey: Self.displayIDKey) as? NSNumber,
-           let match = NSScreen.screens.first(where: { displayID(of: $0) == storedID.uint32Value }) {
-            return (relative, match.visibleFrame)
-        }
-        if let preferred {
-            return (relative, preferred.visibleFrame)
-        }
-        if let first = NSScreen.screens.first {
-            return (relative, first.visibleFrame)
-        }
-        return nil
     }
 
     private func persistCurrentPosition() {
@@ -276,19 +262,12 @@ final class StatusOverlay: NSObject {
         let relative = StatusOverlayLayout.relativeCenter(of: panel.frame, in: visible)
         preferences.set(Double(relative.x), forKey: Self.centerXKey)
         preferences.set(Double(relative.y), forKey: Self.centerYKey)
-        if let id = displayID(of: screen) {
-            preferences.set(NSNumber(value: id), forKey: Self.displayIDKey)
-        }
     }
 
     private func screenContaining(_ frame: NSRect) -> NSScreen? {
         let center = NSPoint(x: frame.midX, y: frame.midY)
         return NSScreen.screens.first(where: { $0.visibleFrame.insetBy(dx: -1, dy: -1).contains(center) })
             ?? NSScreen.screens.first(where: { $0.frame.contains(center) })
-    }
-
-    private func displayID(of screen: NSScreen) -> UInt32? {
-        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
     }
 
     private func installedPanel() -> StatusOverlayPanel {
@@ -434,7 +413,7 @@ final class StatusOverlay: NSObject {
 
     @objc private func screensDidChange() {
         guard let panel, panel.isVisible else { return }
-        reposition(preferred: panel.screen, preserveCustom: true)
+        reposition(preferred: panel.screen)
     }
 
     @objc private func closeTapped() { onClose?() }

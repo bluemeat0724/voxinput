@@ -8,6 +8,7 @@ struct Configuration {
         case local, plan
         case payAsYouGo = "pay-as-you-go"
         case deepSeek = "deepseek"
+        case gemini
 
         var title: String {
             switch self {
@@ -15,6 +16,7 @@ struct Configuration {
             case .plan: "千问 · Token Plan"
             case .payAsYouGo: "千问 · 按量付费"
             case .deepSeek: "DeepSeek ASR"
+            case .gemini: "Gemini ASR"
             }
         }
 
@@ -22,6 +24,7 @@ struct Configuration {
 
         var defaultBaseURL: String {
             if self == .deepSeek { return "https://api.deepseek.com" }
+            if self == .gemini { return Configuration.geminiBaseURL }
             let host = self == .plan ? Self.planHost : "maas.qianwenaiapi.com"
             return "https://\(host)/api/v1"
         }
@@ -31,6 +34,7 @@ struct Configuration {
         .appendingPathComponent("Library/Application Support/audio_input", isDirectory: true)
     static let profileDirectory = dataDirectory.appendingPathComponent("profiles", isDirectory: true)
     static let defaultHotKey = "ctrl+opt+space"
+    static let geminiBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
     static func saveProfile(_ data: Data, at destination: URL) throws {
         let files = FileManager.default
@@ -54,7 +58,7 @@ struct EnhancementSettings: Equatable {
     var cloudASREnabled = false
     var cloudASRSource: Configuration.Source?
     var correctionEnabled = false
-    var correctionModel: CorrectionSelection?
+    var correctionProviderID: UUID?
     var dictionaryEnabled = false
     var memoryEnabled = false
 
@@ -68,17 +72,11 @@ struct EnhancementSettings: Equatable {
         if preferences.object(forKey: key) != nil {
             let record = preferences.dictionary(forKey: key)
             let source = (record?["cloudASRSource"] as? String).flatMap(Configuration.Source.init(rawValue:))
-            let model: CorrectionSelection?
-            if let raw = record?["correctionProviderID"] as? String, let providerID = UUID(uuidString: raw),
-               let modelID = record?["correctionModelID"] as? String, !modelID.isEmpty {
-                model = CorrectionSelection(providerID: providerID, modelID: modelID)
-            } else {
-                model = nil
-            }
+            let providerID = (record?["correctionProviderID"] as? String).flatMap(UUID.init(uuidString:))
             return Self(cloudASREnabled: record?["cloudASREnabled"] as? Bool == true,
                         cloudASRSource: source == .local ? nil : source,
                         correctionEnabled: record?["correctionEnabled"] as? Bool == true,
-                        correctionModel: model,
+                        correctionProviderID: providerID,
                         dictionaryEnabled: record?["dictionaryEnabled"] as? Bool == true,
                         memoryEnabled: record?["memoryEnabled"] as? Bool == true)
         }
@@ -96,9 +94,8 @@ struct EnhancementSettings: Equatable {
             "dictionaryEnabled": dictionaryEnabled, "memoryEnabled": memoryEnabled,
         ]
         if let cloudASRSource { record["cloudASRSource"] = cloudASRSource.rawValue }
-        if let correctionModel {
-            record["correctionProviderID"] = correctionModel.providerID.uuidString
-            record["correctionModelID"] = correctionModel.modelID
+        if let correctionProviderID {
+            record["correctionProviderID"] = correctionProviderID.uuidString
         }
         preferences.set(record, forKey: Self.key)
     }
@@ -130,8 +127,13 @@ struct EnhancementSettings: Equatable {
             throw AudioInputError("Existing correction settings must leave dictionary and Memory off by default.")
         }
         var selected = Self(cloudASREnabled: true, cloudASRSource: .plan, correctionEnabled: true,
-                            correctionModel: .init(providerID: UUID(), modelID: "vendor/model"),
+                            correctionProviderID: UUID(),
                             dictionaryEnabled: true, memoryEnabled: true)
+        preferences.set(["correctionEnabled": true, "correctionProviderID": selected.correctionProviderID?.uuidString ?? "",
+                         "correctionModelID": "retired-model"], forKey: key)
+        guard load(from: preferences).correctionProviderID == selected.correctionProviderID else {
+            throw AudioInputError("A retired model must not clear the selected service provider.")
+        }
         selected.save(in: preferences)
         guard load(from: preferences) == selected, load(from: preferences).usesDictionary,
               load(from: preferences).usesMemory else {
@@ -152,9 +154,13 @@ struct CloudProfile: Codable {
 
     private static let directory = Configuration.profileDirectory
 
-    func recognizer(for source: Configuration.Source) throws -> ([Float]) async throws -> String {
-        if source == .deepSeek { return try DeepSeekRecognizer(key: key).recognize }
-        return try QwenRecognizer(source: source, profile: self).recognize
+    func recognizer(for source: Configuration.Source, session: URLSession? = nil) throws -> ([Float]) async throws -> String {
+        switch source {
+        case .deepSeek: try DeepSeekRecognizer(key: key, session: session).recognize
+        case .gemini: try GeminiRecognizer(key: key, session: session).recognize
+        case .plan, .payAsYouGo: try QwenRecognizer(source: source, profile: self, session: session).recognize
+        case .local: throw AudioInputError("请选择云端语音识别服务。")
+        }
     }
 
     static func load(_ source: Configuration.Source) throws -> Self? {

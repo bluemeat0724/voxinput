@@ -4,8 +4,7 @@ extension CorrectionClient {
     static func selfCheck() async throws {
         let testCases = CorrectionFixture.routes
         let providers = testCases.map { route in
-            CorrectionProvider(kind: route.kind, name: route.name, baseURL: route.base,
-                               key: route.key, models: [route.model, "other-model"])
+            CorrectionProvider(kind: route.kind, name: route.name, baseURL: route.base, key: route.key)
         }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -89,41 +88,41 @@ extension CorrectionClient {
         configuration.protocolClasses = [CorrectionFixture.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        for (route, profile) in zip(testCases, saved) {
-            let selection = CorrectionSelection(providerID: profile.id, modelID: route.model)
-            let matching = saved.filter { $0.contains(selection) }
-            guard matching.count == 1, let provider = matching.first,
-                  try await CorrectionClient(provider: provider, model: selection.modelID,
-                                             session: session).correct(CorrectionFixture.transcript) == route.name else {
-                throw AudioInputError("Correction did not use only the chosen provider, credential, and model.")
+        for (route, provider) in zip(testCases, saved) {
+            guard try await CorrectionClient(provider: provider, session: session)
+                .correct(CorrectionFixture.transcript) == route.name else {
+                throw AudioInputError("Correction did not use the chosen provider and its preset.")
             }
         }
 
-        guard let first = saved.first, let custom = saved.last, let tokenPlan = saved.first(where: { $0.kind == .tokenPlan }),
-              let pay = saved.first(where: { $0.kind == .payAsYouGo }) else {
-            throw AudioInputError("Missing correction test providers.")
+        let deepSeek = saved[0], tokenPlan = saved[1], pay = saved[2], gemini = saved[3]
+        let legacyFile = directory.appendingPathComponent("legacy-providers.json")
+        var legacy = deepSeek
+        legacy.models = ["deepseek-v4-pro"]
+        legacy.thinkingByModel = ["deepseek-v4-pro": .reasoningEffortLow]
+        let archived = CorrectionProvider(kind: .custom, name: "Legacy gateway",
+                                          baseURL: "https://example.invalid/v1", key: "legacy-key",
+                                          models: ["vendor/model"], thinkingByModel: ["vendor/model": .nonThinking])
+        try Configuration.saveProfile([legacy, archived], at: legacyFile)
+        let upgraded = try CorrectionProvider.load(from: legacyFile)
+        guard upgraded == [deepSeek], try upgraded[0].preset.id == "deepseek-flash",
+              (try? CorrectionClient(provider: archived, session: session)) == nil else {
+            throw AudioInputError("Legacy settings must resolve to the shipped preset without routing to archived gateways.")
         }
-        var withDictionary = custom
-        withDictionary.models.append(CorrectionFixture.dictionaryModel)
-        guard try await CorrectionClient(provider: withDictionary, model: CorrectionFixture.dictionaryModel,
-                                         session: session).correct(CorrectionFixture.transcript, dictionary: dictionary) == custom.name else {
-            throw AudioInputError("Correction must send the full saved dictionary with the transcript.")
+        _ = try CorrectionProvider.save(upgraded, to: legacyFile)
+        guard try JSONDecoder().decode([CorrectionProvider].self, from: Data(contentsOf: legacyFile)) == [deepSeek, archived],
+              (try? CorrectionProvider.Preset.decode(Data("deepSeek: {id: missing}".utf8))) == nil else {
+            throw AudioInputError("Saving must preserve archived gateways and reject invalid YAML presets.")
         }
-        withDictionary.models.append(contentsOf: [CorrectionFixture.memoryModel, CorrectionFixture.combinedModel])
-        guard try await CorrectionClient(provider: withDictionary, model: CorrectionFixture.memoryModel,
-                                         session: session).correct(CorrectionFixture.transcript, memory: memory) == custom.name,
-              try await CorrectionClient(provider: withDictionary, model: CorrectionFixture.combinedModel,
-                                         session: session).correct(CorrectionFixture.transcript, dictionary: dictionary,
-                                                                    memory: memory) == custom.name,
-              try await CorrectionClient(provider: withDictionary, model: "vendor/model",
-                                         session: session).correct(CorrectionFixture.transcript, memory: " \n") == custom.name else {
-            throw AudioInputError("Correction must send only enabled Memory and dictionary material.")
-        }
-        let deletedModel = CorrectionSelection(providerID: first.id, modelID: first.models[0])
-        var edited = first
-        edited.models.removeFirst()
-        guard !edited.contains(deletedModel), (try? CorrectionClient(provider: edited, model: deletedModel.modelID)) == nil else {
-            throw AudioInputError("A removed model must be unavailable even when the provider has other models.")
+
+        for (scenario, entries, note) in [("dictionary", dictionary, nil), ("memory", [], memory),
+                                          ("combined", dictionary, memory), ("empty-memory", [], " \n")] {
+            var provider = deepSeek
+            provider.key += "-" + scenario
+            guard try await CorrectionClient(provider: provider, session: session)
+                .correct(CorrectionFixture.transcript, dictionary: entries, memory: note) == deepSeek.name else {
+                throw AudioInputError("Correction must send only enabled Memory and dictionary material.")
+            }
         }
         var mismatched = tokenPlan
         mismatched.baseURL = pay.baseURL
@@ -134,14 +133,18 @@ extension CorrectionClient {
         mismatched = tokenPlan
         mismatched.baseURL = "https://token-plan.maas.qianwenaiapi.com.example.invalid/compatible-mode/v1"
         guard (try? mismatched.validated()) == nil else { throw AudioInputError("Token Plan accepted an unofficial host.") }
-        mismatched = custom
-        mismatched.baseURL = "https://name:secret@example.invalid/v1?key=secret"
-        guard (try? mismatched.validated()) == nil else { throw AudioInputError("A custom provider accepted credentials in its URL.") }
+        mismatched = deepSeek
+        mismatched.baseURL = "https://name:secret@api.deepseek.com/v1?key=secret"
+        guard (try? mismatched.validated()) == nil else { throw AudioInputError("A provider accepted credentials in its URL.") }
+        mismatched = gemini
+        mismatched.baseURL = "https://generativelanguage.googleapis.com.example.invalid/v1beta"
+        guard (try? mismatched.validated()) == nil else { throw AudioInputError("Gemini accepted an unofficial host.") }
 
-        for (model, reason) in [("malformed", "完整"), ("truncated", "完整"), ("quota", "额度"), ("oversized", "上限")] {
-            var provider = custom
-            provider.models.append(model)
-            let client = try CorrectionClient(provider: provider, model: model, session: session)
+        for (model, reason) in [("malformed", "完整"), ("truncated", "完整"), ("quota", "额度"),
+                                ("oversized", "上限"), ("reasoning-content", "启用了思考"), ("reasoning-tokens", "启用了思考")] {
+            var provider = deepSeek
+            provider.key += "-" + model
+            let client = try CorrectionClient(provider: provider, session: session)
             do {
                 _ = try await client.correct(CorrectionFixture.transcript)
             } catch let error as AudioInputError where error.message.contains(reason) {
@@ -149,6 +152,13 @@ extension CorrectionClient {
             }
             throw AudioInputError("Correction accepted an invalid response or returned the wrong error for \(model).")
         }
+
+        var truncatedGemini = gemini
+        truncatedGemini.key = "gemini-truncated"
+        do {
+            _ = try await CorrectionClient(provider: truncatedGemini, session: session).correct(CorrectionFixture.transcript)
+            throw AudioInputError("Gemini accepted a truncated correction.")
+        } catch let error as AudioInputError where error.message.contains("完整") {}
     }
 }
 
@@ -160,6 +170,7 @@ private final class CorrectionFixture: URLProtocol, @unchecked Sendable {
         let path: String
         let key: String
         let model: String
+
     }
 
     private struct Input: Decodable, Equatable {
@@ -169,9 +180,6 @@ private final class CorrectionFixture: URLProtocol, @unchecked Sendable {
     }
 
     static let transcript = "检查 Swift PR #42，版本 1.2.3。\n保留引号 \"main\"。"
-    static let dictionaryModel = "dictionary-fixture"
-    static let memoryModel = "memory-fixture"
-    static let combinedModel = "dictionary-memory-fixture"
     static let dictionary = [
         DictionaryEntry(standard: "OpenAI", misrecognitions: ["openai", "欧喷 AI"]),
         DictionaryEntry(standard: "C++ \"SDK\""),
@@ -182,14 +190,13 @@ private final class CorrectionFixture: URLProtocol, @unchecked Sendable {
               path: "https://api.deepseek.com/chat/completions", key: "deepseek-fixture", model: "deepseek-flash"),
         Route(kind: .tokenPlan, name: "Token Plan", base: CorrectionProvider.Kind.tokenPlan.defaultBaseURL,
               path: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/chat/completions",
-              key: "sk-sp-token-fixture", model: "qwen-plan-fixture"),
+              key: "sk-sp-token-fixture", model: "qwen3.8-flash"),
         Route(kind: .payAsYouGo, name: "百炼按量", base: "https://fixture.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/",
               path: "https://fixture.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
-              key: "sk-pay-fixture", model: "qwen-pay-fixture"),
-        Route(kind: .custom, name: "自定义 A", base: "https://first.example.invalid/openai/v1",
-              path: "https://first.example.invalid/openai/v1/chat/completions", key: "custom-a", model: "vendor/model"),
-        Route(kind: .custom, name: "自定义 B", base: "https://second.example.invalid/v1/chat/completions",
-              path: "https://second.example.invalid/v1/chat/completions", key: "custom-b", model: "vendor/model"),
+              key: "sk-pay-fixture", model: "qwen3.8-flash"),
+        Route(kind: .gemini, name: "Gemini", base: "https://generativelanguage.googleapis.com/v1beta",
+              path: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+              key: "gemini-fixture", model: "gemini-3.8-flash"),
     ]
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -208,38 +215,83 @@ private final class CorrectionFixture: URLProtocol, @unchecked Sendable {
             }
         }
         let authorization = request.value(forHTTPHeaderField: "Authorization")
-        let fixtureModels = ["malformed", "truncated", "quota", "oversized", Self.dictionaryModel,
-                             Self.memoryModel, Self.combinedModel]
-        guard let route = Self.routes.first(where: { authorization == "Bearer \($0.key)" }),
-              let url = request.url, url.absoluteString == route.path, request.httpMethod == "POST",
-              let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
-              Set(payload.keys) == ["model", "messages", "stream"], payload["stream"] as? Bool == false,
-              let model = payload["model"] as? String,
-              model == route.model || (route.name == "自定义 B" && fixtureModels.contains(model)),
-              let messages = payload["messages"] as? [[String: String]], messages.count == 2,
-              messages[0]["role"] == "system", messages[1]["role"] == "user",
-              let content = messages[1]["content"],
-              let input = try? JSONDecoder().decode(Input.self, from: Data(content.utf8)),
-              input == Input(transcript: Self.transcript,
-                             dictionary: [Self.dictionaryModel, Self.combinedModel].contains(model) ? Self.dictionary : nil,
-                             memory: [Self.memoryModel, Self.combinedModel].contains(model) ? Self.memory : nil),
-              [Self.dictionaryModel, Self.memoryModel, Self.combinedModel].contains(model)
-                || (try? JSONDecoder().decode([String: String].self, from: Data(content.utf8)))
-                == ["transcript": Self.transcript] else {
-            client?.urlProtocol(self, didFailWithError: AudioInputError("Wrong correction route or text payload."))
+        let googleKey = request.value(forHTTPHeaderField: "x-goog-api-key")
+        guard let route = Self.routes.first(where: {
+            if $0.kind == .gemini {
+                return authorization == nil && (googleKey == $0.key || googleKey == "gemini-truncated")
+            }
+            return googleKey == nil && (authorization == "Bearer \($0.key)"
+                || ($0.kind == .deepSeek && authorization?.hasPrefix("Bearer \($0.key)-") == true))
+        }), request.url?.absoluteString == route.path, request.httpMethod == "POST",
+              let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            failFixture()
             return
         }
-        let output = model == "malformed" ? "解释和回答" : "{\"text\":\"\(route.name)\"}"
-        let data = model == "oversized" ? Data(repeating: 32, count: CorrectionClient.responseLimit + 1)
-            : (try? JSONSerialization.data(withJSONObject: ["choices": [[
-                "finish_reason": model == "truncated" ? "length" : "stop",
-                "message": ["content": output],
-            ]]])) ?? Data()
-        guard let response = HTTPURLResponse(url: url, statusCode: model == "quota" ? 429 : 200,
+        let scenario = authorization.flatMap {
+            $0.hasPrefix("Bearer \(route.key)-") ? String($0.dropFirst("Bearer \(route.key)-".count)) : nil
+        }
+        let content: String
+        if route.kind == .gemini {
+            let system = payload["systemInstruction"] as? [String: [[String: String]]]
+            let contents = payload["contents"] as? [[String: Any]]
+            let config = payload["generationConfig"] as? [String: [String: String]]
+            guard Set(payload.keys) == ["systemInstruction", "contents", "generationConfig"],
+                  config == ["thinkingConfig": ["thinkingLevel": "LOW"]],
+                  system?["parts"]?.first?["text"]?.contains("纠正语音转写") == true,
+                  contents?.count == 1, contents?.first?["role"] as? String == "user",
+                  let parts = contents?.first?["parts"] as? [[String: String]], let text = parts.first?["text"] else {
+                failFixture()
+                return
+            }
+            content = text
+        } else {
+            let thinkingKeys = Set(payload.keys).subtracting(["model", "messages", "stream"])
+            let validThinking = route.kind == .deepSeek
+                ? thinkingKeys == ["thinking"] && payload["thinking"] as? [String: String] == ["type": "disabled"]
+                : thinkingKeys == ["enable_thinking"] && payload["enable_thinking"] as? Bool == false
+            guard payload["stream"] as? Bool == false, payload["model"] as? String == route.model,
+                  let messages = payload["messages"] as? [[String: String]], messages.count == 2,
+                  messages[0]["role"] == "system", messages[1]["role"] == "user",
+                  let text = messages[1]["content"], validThinking else {
+                failFixture()
+                return
+            }
+            content = text
+        }
+        guard let input = try? JSONDecoder().decode(Input.self, from: Data(content.utf8)),
+              input == Input(transcript: Self.transcript,
+                             dictionary: scenario == "dictionary" || scenario == "combined" ? Self.dictionary : nil,
+                             memory: scenario == "memory" || scenario == "combined" ? Self.memory : nil),
+              ["dictionary", "memory", "combined"].contains(scenario ?? "")
+                || (try? JSONDecoder().decode([String: String].self, from: Data(content.utf8)))
+                == ["transcript": Self.transcript] else {
+            failFixture()
+            return
+        }
+        let output = scenario == "malformed" ? "解释和回答" : "{\"text\":\"\(route.name)\"}"
+        var responseBody: [String: Any]
+        if route.kind == .gemini {
+            responseBody = ["candidates": [[
+                "finishReason": googleKey == "gemini-truncated" ? "MAX_TOKENS" : "STOP",
+                "content": ["parts": [["thought": true, "text": "private reasoning"], ["text": output]]],
+            ]]]
+        } else {
+            var message = ["content": output]
+            if scenario == "reasoning-content" { message["reasoning_content"] = "private reasoning" }
+            responseBody = ["choices": [["finish_reason": scenario == "truncated" ? "length" : "stop", "message": message]]]
+            if scenario == "reasoning-tokens" { responseBody["usage"] = ["completion_tokens_details": ["reasoning_tokens": 12]] }
+        }
+        let data = scenario == "oversized" ? Data(repeating: 32, count: CorrectionClient.responseLimit + 1)
+            : (try? JSONSerialization.data(withJSONObject: responseBody)) ?? Data()
+        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: scenario == "quota" ? 429 : 200,
                                              httpVersion: "HTTP/1.1", headerFields: nil) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func failFixture() {
+        client?.urlProtocol(self, didFailWithError: AudioInputError("Wrong correction route or text payload."))
     }
 
     override func stopLoading() {}

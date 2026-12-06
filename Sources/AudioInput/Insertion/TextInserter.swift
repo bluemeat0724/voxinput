@@ -35,8 +35,6 @@ struct TextInserter {
             return .copiedToClipboard
         }
         let field = element("AXEditableAncestor", of: focus) ?? focus
-        let valueBefore = stringAttribute(kAXValueAttribute, of: field)
-        let selection = selectedRange(of: field)
 
         let originalChange = pasteboard.changeCount
         var snapshot: [NSPasteboardItem] = []
@@ -55,11 +53,17 @@ struct TextInserter {
         guard let paste = pasteAction(for: app, pid: pid) else {
             throw AudioInputError("无法提交粘贴。请检查辅助功能权限。")
         }
+        let (valueBefore, selection) = try await Self.readInsertionBaseline {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let current = element(kAXFocusedUIElementAttribute, of: app),
+                  CFEqual(focus, current), isEditable(current) else {
+                throw AudioInputError("The input focus changed before insertion.")
+            }
+            return (stringAttribute(kAXValueAttribute, of: field), selectedRange(of: field))
+        }
         try Task.checkCancellation()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let current = element(kAXFocusedUIElementAttribute, of: app), CFEqual(focus, current), isEditable(current),
-              pasteboard.changeCount == originalChange else {
-            throw AudioInputError("The input focus or clipboard changed before insertion.")
+        guard pasteboard.changeCount == originalChange else {
+            throw AudioInputError("The clipboard changed before insertion.")
         }
         pasteboard.clearContents()
         let staged = pasteboard.setString(text, forType: .string)
@@ -98,7 +102,21 @@ struct TextInserter {
                 if !snapshot.isEmpty { _ = pasteboard.writeObjects(snapshot) }
             }
         )
+        if conclusion == .submitted(.unreadableTarget) {
+            log.notice("Paste baseline unavailable: target=\(pid, privacy: .public) valueReadable=\(valueBefore != nil, privacy: .public) selectionReadable=\(selection != nil, privacy: .public)")
+        }
         return Self.outcome(from: conclusion, pid: pid, focus: focus, field: field, text: text)
+    }
+
+    private static func readInsertionBaseline(
+        _ sample: () throws -> (value: String?, selection: NSRange?)
+    ) async throws -> (value: String?, selection: NSRange?) {
+        let first = try sample()
+        if let value = first.value, let selection = first.selection, NSMaxRange(selection) <= value.utf16.count {
+            return first
+        }
+        try await Task.sleep(for: .seconds(InsertionConfirmation.interval))
+        return try sample()
     }
 
     func replace(
@@ -346,6 +364,16 @@ struct TextInserter {
     }
 
     static func selfCheck() async throws {
+        let caret = NSRange(location: 2, length: 0)
+        var reads = 0
+        let baseline = try await readInsertionBaseline {
+            reads += 1
+            return (reads == 1 ? nil : "原文", caret)
+        }
+        guard baseline.value == "原文", baseline.selection == caret, reads == 2 else {
+            throw AudioInputError("An unreadable insertion baseline should be sampled once more before pasting.")
+        }
+
         let input: [String: Any] = [kAXRoleAttribute: kAXTextAreaRole, "ChromeAXNodeId": 1]
         for (field, writable, expected) in [
             (input, [kAXSelectedTextRangeAttribute], true),

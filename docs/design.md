@@ -45,7 +45,7 @@ Core ML 在 CPU 上做音频预处理，通过 `cpuAndNeuralEngine` 执行 Sense
 
 Base URL 使用 HTTPS。兼容路径 `/compatible-mode/v1` 会转换为 `/api/v1`，并保留所填主机。各来源的测试转写使用随应用附带的公开短句，显示调用识别器到收到结果的耗时。本地测试复用所选模型、目录和 SenseVoice 的 ITN 设置。首次测试耗时包含模型加载。配置和识别错误显示在设置或菜单中。失败时保留当前来源。
 
-产品显示名、Swift 包和可执行文件名是 VoxInput，构建产物为 `VoxInput.app`。源文件仍在 `Sources/AudioInput/`。Bundle ID 仍为 `local.audio-input`。设置域、模型与配置目录，以及 `AUDIO_INPUT_*` 环境变量保持不变，以便沿用已有设置和凭据。签名身份名称仍为 `AudioInput Local Signing`。麦克风使用声明放在 `Info.plist`。跨应用写入使用辅助功能权限。使用单独的 Command 快捷键时，还需要输入监控权限。构建只生成一份签名包，并用符号链接保留旧的 AudioInput 命令行路径，说明见 [构建与验证](development.md)。
+正式版 `VoxInput.app` 使用 `local.audio-input`，开发版 `VoxInput 开发版.app` 沿用原验证版的 `local.audio-input.phase1-check`。各自在固定路径安装并复用原签名证书。两个版本的偏好设置独立，共用本地模型和服务配置。跨应用写入需要辅助功能权限，录音需要麦克风权限，输入监控按单独 Command 快捷键的提示授权。 [构建与验证](development.md)
 
 如果本机「应用程序」里已经有 AudioInput.app，不要同时再放一份 VoxInput.app。两者使用相同的 Bundle ID，并排安装会在 Finder 中出现两个应用。构建脚本不会删除或移动 `/Applications` 中已有的应用。显示名和安装路径变化后，系统仍可能再次询问权限。这条从 AudioInput.app 换到 VoxInput.app 的升级路径尚未按发行安装步骤单独实测。
 
@@ -73,24 +73,24 @@ Base URL 使用 HTTPS。兼容路径 `/compatible-mode/v1` 会转换为 `/api/v1
 
 组合快捷键用 Carbon 的 `RegisterEventHotKey`。单键 Command 用 Quartz 只读事件监听。Esc 在录音、识别和补充识别时注册。用 AVAudioEngine 采集麦克风，AVAudioConverter 输出 16 kHz 单声道 Float32 样本。SwiftPM 静态链接 sherpa-onnx 2.0.1 的 macOS ARM64 ASR 静态库及同包 ONNX Runtime。千问用 URLSession 请求，WAV 编码留在千问实现内。 [Apple AVAudioConverter](https://developer.apple.com/documentation/avfaudio/avaudioconverter) · [sherpa-onnx 2.0.1](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.1)
 
-| 文件 | 职责 |
+| 文件（相对于 `Sources/AudioInput/`） | 职责 |
 | --- | --- |
 | `App.swift` | 入口、事件循环、权限检查。读取配置，组装听写、全局快捷键、菜单栏和反馈。 |
-| `StatusMenu.swift` | 显示听写状态，提供识别来源、补充识别和快捷键设置。 |
-| `DictationController.swift` | 管理一次听写的生命周期、超时、取消和最近结果。入口包括 `start()`、`stop()`、`cancel()` 和 `refine()`。 |
-| `HotKey.swift` | 注册组合键、监听单键 Command，把按键和手势打断交给听写入口。 |
-| `AudioRecorder.swift` | 管理麦克风和音频转换，停止后交出一段样本。 |
-| `LocalRecognizer.swift` | 解析模型路径，在后台串行复用识别器，每段创建并释放自己的识别流。 |
-| `TextInserter.swift` | 检查当前焦点，执行粘贴或安全替换，并恢复剪贴板。 |
-| `InsertionConfirmation.swift` | 根据辅助功能读回判断写入是否已落入预期范围。 |
-| `InsertionSafety.swift` | 计算插入范围，并在确认原文位置后执行替换。 |
+| `UI/StatusMenu.swift` | 显示听写状态，提供识别来源、补充识别和快捷键设置。 |
+| `Dictation/DictationController.swift` | 管理一次听写的生命周期、超时、取消和最近结果。入口包括 `start()`、`stop()`、`cancel()` 和 `refine()`。 |
+| `Dictation/HotKey.swift` | 注册组合键、监听单键 Command，把按键和手势打断交给听写入口。 |
+| `Dictation/AudioRecorder.swift` | 管理麦克风和音频转换，停止后交出一段样本。 |
+| `Recognition/LocalRecognizer.swift` | 解析模型路径，在后台串行复用识别器，每段创建并释放自己的识别流。 |
+| `Insertion/TextInserter.swift` | 检查当前焦点，执行粘贴或安全替换，并恢复剪贴板。 |
+| `Insertion/InsertionConfirmation.swift` | 根据辅助功能读回判断写入是否已落入预期范围。 |
+| `Insertion/InsertionSafety.swift` | 计算插入范围，并在确认原文位置后执行替换。 |
 | `Configuration.swift` | 保存识别选项及默认值，读写本地千问配置。 |
-| `RecognitionSettings.swift` | 管理来源配置、模型目录选择、补充服务、下载进度和测试转写。 |
-| `SenseVoiceCoreML.swift` | 复用 Core ML 模型，分段识别较长录音。 |
-| `LocalModel.swift` | 检查、下载、校验和安装本地模型。 |
-| `QwenRecognizer.swift`、`DeepSeekRecognizer.swift` | 负责各云端来源的认证、请求和转写解析，共用 WAV 编码。 |
-| `RefineTake.swift`、`RefineGesture.swift`、`SupplementRecognition.swift` | 负责补充录音的有界保留、双击消歧，以及补充识别的配置加载与写回。 |
-| `FeedbackState.swift`、`FeedbackPresenter.swift`、`StatusOverlay.swift`、`ScreenGlow.swift` | 负责统一可见状态、底部浮层和可选光效。边缘光效只作用在目标显示屏上，不申请屏幕录制权限。 |
+| `UI/RecognitionSettings.swift` | 管理来源配置、模型目录选择、补充服务、下载进度和测试转写。 |
+| `Recognition/SenseVoiceCoreML.swift` | 复用 Core ML 模型，分段识别较长录音。 |
+| `Recognition/LocalModel.swift` | 检查、下载、校验和安装本地模型。 |
+| `Recognition/QwenRecognizer.swift`、`Recognition/DeepSeekRecognizer.swift` | 负责各云端来源的认证、请求和转写解析，共用 WAV 编码。 |
+| `Enhancement/RefineTake.swift`、`Enhancement/RefineGesture.swift`、`Enhancement/SupplementRecognition.swift` | 负责补充录音的有界保留、双击消歧，以及补充识别的配置加载与写回。 |
+| `UI/FeedbackState.swift`、`UI/FeedbackPresenter.swift`、`UI/StatusOverlay.swift`、`UI/ScreenGlow.swift` | 负责统一可见状态、底部浮层和可选光效。边缘光效只作用在目标显示屏上，不申请屏幕录制权限。 |
 
 录音器和写入器直接使用具体类型。识别只需要一个入口 `([Float]) async throws -> String`，由 `App.swift` 根据配置传入本地或云端方法。控制器始终拿同样的样本、接同样的文本，也可以传入一个固定结果验证流程。
 

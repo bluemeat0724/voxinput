@@ -52,6 +52,33 @@ extension QwenRecognizer {
                 continue
             }
         }
+
+        let gemini = CloudProfile(key: "gemini-test", baseURL: Configuration.Source.gemini.defaultBaseURL)
+        let recognize = try gemini.recognizer(for: .gemini, session: session)
+        guard try await recognize([-1, 0, 1]) == "测试成功。" else {
+            throw AudioInputError("Gemini fixture returned the wrong transcript.")
+        }
+        for (key, reason, noSpeech) in [
+            ("gemini-empty", "未识别到语音", true),
+            ("gemini-incomplete", "完整", false),
+            ("gemini-denied", "HTTP 403", false),
+        ] {
+            let recognizer = try GeminiRecognizer(key: key, session: session)
+            do {
+                _ = try await recognizer.recognize([-1, 0, 1])
+            } catch let error as AudioInputError where error.message.contains(reason) && error.noSpeech == noSpeech {
+                continue
+            }
+            throw AudioInputError("Gemini fixture failed for \(key).")
+        }
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await GeminiRecognizer(key: gemini.key, session: session).recognize([-1, 0, 1])
+        }
+        do {
+            _ = try await cancelled.value
+            throw AudioInputError("Gemini accepted a cancelled recognition request.")
+        } catch is CancellationError {}
     }
 }
 
@@ -94,6 +121,26 @@ private final class QwenFixture: URLProtocol, @unchecked Sendable {
         }
 
         let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        if let key = request.value(forHTTPHeaderField: "x-goog-api-key") {
+            let audio = (payload?["input"] as? [[String: String]])?.first
+            let configuration = payload?["generation_config"] as? [String: [String: [String: String]]]
+            guard request.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/interactions",
+                  request.httpMethod == "POST", authorization == nil, payload?["store"] as? Bool == false,
+                  payload?["model"] as? String == "gemini-3.5-transcribe",
+                  configuration == ["transcription_config": ["mode": ["type": "verbatim"]]],
+                  audio == ["type": "audio", "mime_type": "audio/wav", "data": wav.base64EncodedString()] else {
+                client?.urlProtocol(self, didFailWithError: AudioInputError("Unexpected Gemini request or WAV payload."))
+                return
+            }
+            let (status, result) = switch key {
+            case "gemini-empty": (200, #"{"status":"completed","steps":[]}"#)
+            case "gemini-incomplete": (200, #"{"status":"incomplete","steps":[{"type":"model_output","content":[{"type":"text","text":"不完整"}]}]}"#)
+            case "gemini-denied": (403, #"{"error":{"message":"not for display"}}"#)
+            default: (200, #"{"status":"completed","steps":[{"type":"thought","content":[{"type":"text","text":"不应输出"}]},{"type":"model_output","content":[{"type":"text","text":"测试"},{"type":"text","text":"成功。"}]}]}"#)
+            }
+            respond(status: status, json: result)
+            return
+        }
         let input = payload?["input"] as? [String: Any]
         let messages = input?["messages"] as? [[String: Any]]
         let content = messages?.first?["content"] as? [[String: Any]]

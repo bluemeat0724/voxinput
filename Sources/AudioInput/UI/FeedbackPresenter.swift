@@ -154,6 +154,14 @@ final class FeedbackPresenter {
     }
 
     private static func screen(for app: NSRunningApplication) -> NSScreen? {
+        let screens = NSScreen.screens
+        guard screens.count > 1 else { return screens.first }
+        let displayBounds = screens.map { screen in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return CGRect.null
+            }
+            return CGDisplayBounds(id.uint32Value)
+        }
         let options = CGWindowListOption(arrayLiteral: .optionOnScreenOnly, .excludeDesktopElements)
         guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return nil
@@ -161,18 +169,44 @@ final class FeedbackPresenter {
         let pid = Int(app.processIdentifier)
         for window in info {
             guard window[kCGWindowOwnerPID as String] as? Int == pid,
-                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-            let rect = CGRect(x: bounds["X"] ?? 0, y: bounds["Y"] ?? 0,
-                              width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0)
-            if rect.width < 40 || rect.height < 40 { continue }
-            if let screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) }) {
-                return screen
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 40, rect.height >= 40 else { continue }
+            if let index = screenIndex(for: rect, in: displayBounds) {
+                return screens[index]
             }
         }
         return nil
     }
 
+    private static func screenIndex(for window: CGRect, in displayBounds: [CGRect]) -> Int? {
+        var bestIndex: Int?
+        var bestArea: CGFloat = 0
+        for (index, bounds) in displayBounds.enumerated() {
+            let overlap = window.intersection(bounds)
+            guard !overlap.isEmpty else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestIndex = index
+                bestArea = area
+            }
+        }
+        return bestIndex
+    }
+
     static func selfCheck() throws {
+        let displays = [
+            CGRect(x: 0, y: 0, width: 1710, height: 1112),
+            CGRect(x: -1022, y: -1080, width: 1920, height: 1080),
+            CGRect(x: 898, y: -1080, width: 1920, height: 1080),
+        ]
+        guard screenIndex(for: CGRect(x: -900, y: -1000, width: 800, height: 700), in: displays) == 1,
+              screenIndex(for: CGRect(x: 800, y: -900, width: 1000, height: 800), in: displays) == 2,
+              screenIndex(for: CGRect(x: 4000, y: 0, width: 800, height: 800), in: displays) == nil else {
+            throw AudioInputError("The overlay should use the display with the largest window intersection.")
+        }
+
         var presented: [FeedbackKind] = []
         var generation: UInt64 = 0
         var current = FeedbackKind.hidden

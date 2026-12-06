@@ -64,19 +64,19 @@ flowchart LR
 
 ### 阶段 0　设置窗口、统一入口与云端 ASR 迁移
 
-1. 从现有设置窗口分出「通用」「语音识别」「双击增强」，接入现有设置、模型下载和转写测试。菜单和双击都调用同一个增强入口。重识别服务从已保存的千问 Token Plan、千问按量付费和 DeepSeek ASR 中选择，复用现有 `CloudProfile` 和识别器。 [RecognitionSettings.swift](../Sources/AudioInput/RecognitionSettings.swift) · [StatusMenu.swift](../Sources/AudioInput/StatusMenu.swift) · [Configuration.swift](../Sources/AudioInput/Configuration.swift)
+1. 从现有设置窗口分出「通用」「语音识别」「双击增强」，接入现有设置、模型下载和转写测试。菜单和双击都调用同一个增强入口。重识别服务从已保存的千问 Token Plan、千问按量付费和 DeepSeek ASR 中选择，复用现有 `CloudProfile` 和识别器。 [RecognitionSettings.swift](../Sources/AudioInput/UI/RecognitionSettings.swift) · [StatusMenu.swift](../Sources/AudioInput/UI/StatusMenu.swift) · [Configuration.swift](../Sources/AudioInput/Configuration.swift)
 2. 首次载入新设置时，把有效的旧 `supplementSource` 迁移为已开启的「云端 ASR 重识别」及所选服务。若来源可识别但配置文件缺失，显示待配置并保留原选择。新安装和未选补充服务的安装默认关闭。迁移只在新设置尚未写入时进行，用户之后关闭或更换服务的选择以新设置为准。
-3. 让 `RefineTakeStore` 记录本次听写的实际来源、文本与可选写入凭据。最近记录在内存中保留 5 分钟。音频只为开启重识别的本地听写保留，所以刚启用重识别时从下一次本地听写开始留音频。新录音、主识别来源切换、锁屏、休眠及退出使旧记录失效。过期阻止新任务，已经启动的任务沿用当前租约。 [App.swift](../Sources/AudioInput/App.swift) · [RefineGesture.swift](../Sources/AudioInput/RefineGesture.swift) · [RefineTake.swift](../Sources/AudioInput/RefineTake.swift)
-4. 启动时取本次记录与已保存配置快照，一次只运行一个增强任务。每次触发使用独立租约，包括取消后对同一段录音的重试。只有持有当前租约的任务可以发送后续请求、进入写回、更新结果或释放该租约。最终候选去掉首尾空白后与原始转写比较，一致直接结束。复用现有 AX 目标与 UTF-16 范围核验、定向粘贴回退和读回确认。一旦发出替换写入，该记录结束增强资格，避免重复提交。 [DictationController.swift](../Sources/AudioInput/DictationController.swift) · [SupplementRecognition.swift](../Sources/AudioInput/SupplementRecognition.swift) · [TextInserter.swift](../Sources/AudioInput/TextInserter.swift)
+3. 让 `RefineTakeStore` 记录本次听写的实际来源、文本与可选写入凭据。最近记录在内存中保留 5 分钟。音频只为开启重识别的本地听写保留，所以刚启用重识别时从下一次本地听写开始留音频。新录音、主识别来源切换、锁屏、休眠及退出使旧记录失效。过期阻止新任务，已经启动的任务沿用当前租约。 [App.swift](../Sources/AudioInput/App.swift) · [RefineGesture.swift](../Sources/AudioInput/Enhancement/RefineGesture.swift) · [RefineTake.swift](../Sources/AudioInput/Enhancement/RefineTake.swift)
+4. 启动时取本次记录与已保存配置快照，一次只运行一个增强任务。每次触发使用独立租约，包括取消后对同一段录音的重试。只有持有当前租约的任务可以发送后续请求、进入写回、更新结果或释放该租约。最终候选去掉首尾空白后与原始转写比较，一致直接结束。复用现有 AX 目标与 UTF-16 范围核验、定向粘贴回退和读回确认。一旦发出替换写入，该记录结束增强资格，避免重复提交。 [DictationController.swift](../Sources/AudioInput/Dictation/DictationController.swift) · [SupplementRecognition.swift](../Sources/AudioInput/Enhancement/SupplementRecognition.swift) · [TextInserter.swift](../Sources/AudioInput/Insertion/TextInserter.swift)
 
 **验收。** 旧用户升级后可按原快捷键重识别，关掉开关后重启仍保持关闭。切换、按住、组合键和单 Command 各走原录音交互。覆盖过期、手改原文、焦点切换、相同结果及未确认写入。取消后立刻重试同一段录音时，只有新任务能写回和更新状态。用至少一个真实编辑器验证替换和手动复制路径。
 
 ### 阶段 1　大模型纠错与串联
 
-1. 纠错模型页支持 DeepSeek、阿里 Token Plan、阿里按量付费和多个自定义服务商。每条配置有名称、Base URL、API Key 和按行维护的模型 ID。服务商目录使用独立的 `profiles/correction-providers.json`，按现有 `0700` 目录、`0600` 文件和原子替换策略保存。 [配置实现](../Sources/AudioInput/CorrectionProvider.swift)
+1. 纠错模型页支持 DeepSeek、阿里 Token Plan、阿里按量付费和多个自定义服务商。每条配置有名称、Base URL、API Key 和按行维护的模型 ID。服务商目录使用独立的 `profiles/correction-providers.json`，按现有 `0700` 目录、`0600` 文件和原子替换策略保存。 [配置实现](../Sources/AudioInput/Enhancement/CorrectionProvider.swift)
 2. DeepSeek 预设使用官方 Chat Completions 地址，阿里预设校验套餐、Key 与官方文本端点是否匹配。自定义服务接受 HTTPS 的 OpenAI 兼容 Base URL。测试用当前填写的配置和所选模型发送固定示例。Token Plan 接入用于本机双击、菜单和测试按钮的单次交互，设置页附套餐使用规范。 [DeepSeek 接口](https://api-docs.deepseek.com/api/create-chat-completion/) · [千问接入指南](https://platform.qianwenai.com/docs/developer-guides/clients-and-developer-tools/vscode) · [Token Plan 使用规范](https://platform.qianwenai.com/docs/token-plan/token-plan-permissions-and-usage)
-3. 「双击增强」在已保存模型中持久化选定一项，按服务商 ID 和模型 ID 区分同名模型。纠错默认关闭，初始无选中项。移除选中模型或服务商后显示「待配置」。一次增强只向选定模型发送一次非流式文本请求，复用禁止重定向的委托。固定提示词要求仅修正识别错误，客户端校验 `choices[0].message.content` 中完整、非空的 `text` 和大小边界。 [客户端实现](../Sources/AudioInput/CorrectionClient.swift)
-4. `.refining` 负责一次可取消的增强任务。按勾选项执行 ASR、选择基础转写、执行大模型，并按结果表收口到同一处写回。关闭重识别时释放音频，最近文本及其有效期留给纠错。部分失败时菜单可查看失败环节，实际写回状态仍单独展示。 [增强编排](../Sources/AudioInput/SupplementRecognition.swift)
+3. 「双击增强」在已保存模型中持久化选定一项，按服务商 ID 和模型 ID 区分同名模型。纠错默认关闭，初始无选中项。移除选中模型或服务商后显示「待配置」。一次增强只向选定模型发送一次非流式文本请求，复用禁止重定向的委托。固定提示词要求仅修正识别错误，客户端校验 `choices[0].message.content` 中完整、非空的 `text` 和大小边界。 [客户端实现](../Sources/AudioInput/Enhancement/CorrectionClient.swift)
+4. `.refining` 负责一次可取消的增强任务。按勾选项执行 ASR、选择基础转写、执行大模型，并按结果表收口到同一处写回。关闭重识别时释放音频，最近文本及其有效期留给纠错。部分失败时菜单可查看失败环节，实际写回状态仍单独展示。 [增强编排](../Sources/AudioInput/Enhancement/SupplementRecognition.swift)
 
 **验收。** `--self-check` 覆盖三种内置服务、多个自定义服务、模型路由、格式异常、两阶段成功与失败组合及取消。桌面上用固定示例检查各配置的连通性，再用含专名、数字、版本号及中英混排的转写检查纠错与安全写回。
 
@@ -97,7 +97,7 @@ flowchart LR
 ### 阶段 4　Codex 会话上下文
 
 1. 用户设置最近 N 个已完成轮次，默认 3。大模型和上下文都开启，且写入确认发生在 Codex 会话输入框时，在听写出字后为这次记录绑定会话 ID。增强时重新核对前台 Codex 进程、窗口、输入框、原文范围和会话 ID。比对会话 ID 可识别同一窗口内复用输入框的两个会话。任一项无法确认时，继续执行普通纠错。
-2. 参考探针，通过辅助功能验证会话输入框。等听写快捷键释放后，向目标进程发出 `⌘⌥L` 并解析新复制的本机会话链接。用一次串行的剪贴板操作完成快照、复制和恢复，并用 `changeCount` 保护用户在此期间的新复制内容。为取消后已发出的复制动作完成同样的安全收尾。无法解析、远端或临时会话、快捷键冲突和访问失败都作为本次上下文不可用。 [Codex 上下文探针](../scripts/codex-context-probe/main.swift)
+2. 参考探针，通过辅助功能验证会话输入框。等听写快捷键释放后，向目标进程发出 `⌘⌥L` 并解析新复制的本机会话链接。用一次串行的剪贴板操作完成快照、复制和恢复，并用 `changeCount` 保护用户在此期间的新复制内容。为取消后已发出的复制动作完成同样的安全收尾。无法解析、远端或临时会话、快捷键冲突和访问失败都作为本次上下文不可用。 [Codex 上下文探针](../Sources/AudioInput/Enhancement/CodexContextProbe.swift)
 3. 启动目标 Codex 应用内的 App Server，使用 stdio 完成初始化，仅调用 `thread/turns/list` 读取对应已保存的历史。按倒序分页筛选已完成轮次，取到 N 轮后按时间正序组装。保留用户的文字和助手最终答复，早期历史沿用探针的计划或旧版答复回退规则。工具事件、附件和执行输出在组装时过滤。分页、单次响应和总耗时均设上限。结束、取消或超时后关闭管道并回收子进程。 [Codex App Server 会话历史](https://learn.chatgpt.com/docs/app-server#list-thread-turns)
 4. 发出纠错请求前再次核对原输入目标和会话 ID。启用且匹配时，直接把取到的历史作为纠错提示词的一部分发送到当前配置的大模型接收地址。核对失败时用其他已启用的材料继续纠错。会话 ID 随这段听写失效，获取的文字只在本次任务中持有。未取得上下文、历史短于请求轮数或因容量减少轮数时，在菜单提供原因或轮数反馈。
 
@@ -114,4 +114,4 @@ flowchart LR
 | Codex | 最近 1–10 个已完成轮次，默认 3。链接等待上限 1 秒，App Server 取历史总时限 5 秒，最多 5 页，每条协议响应最多 2 MiB。提示词中会话文本最多 16 KiB，超限从最旧整轮开始移除。 |
 | 请求与输出 | 保留完整基础转写。序列化的纠错请求最多 96 KiB，响应最多 128 KiB，最终文本最多 32 KiB。请求超限先去掉最旧的 Codex 轮次。仍超限则按模型失败处理。 |
 
-阶段 0–3 已通过完整 `--self-check`，覆盖纠错服务路由、词典、Memory、降级和写回夹具。2026-12-03 用户确认最新验证版的听写和双击增强运行正常。Codex 独立探针已通过 `sh scripts/codex-context-probe/run.sh --self-check`，阶段 4 的应用接入及会话匹配仍待开发和验收。
+阶段 0–3 已通过完整 `--self-check`，覆盖纠错服务路由、词典、Memory、降级和写回夹具。2026-12-03 用户确认最新验证版的听写和双击增强运行正常。Codex 探针通过 `sh scripts/codex-context-probe/run.sh --self-check` 在开发版内自检，阶段 4 的听写流程接入及会话匹配仍待开发和验收。

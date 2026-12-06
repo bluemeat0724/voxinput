@@ -1,33 +1,54 @@
 # VoxInput 构建与验证
 
-本文说明预发行版 v0.4.0 的构建、命令行和自检。产物是 `VoxInput.app`。产品决策见 [产品与系统设计](design.md)。日常使用下载包时，见 [README](../README.md)。
+本文说明 VoxInput 的开发、打包和验证。产品决策见 [产品与系统设计](design.md)。日常使用下载包时，见 [README](../README.md)。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `Sources/AudioInput/` | 应用入口、共享配置、Swift 源码与内置预设。源码按听写、识别、增强、写入和界面归组。 [源码路径](design.md#程序结构) |
+| `Sources/CSherpaOnnx/` | sherpa-onnx 的 C 模块声明。 |
+| `scripts/` | 构建、签名和打包入口。`resources/` 包含打包配置、图标、示例音频和许可证。 |
+| `docs/` | 产品设计、界面及开发文档。 |
+| `benchmarks/` | 性能测试指南和报告。 [测试指南](../benchmarks/README.md) |
+| `.build/` | SwiftPM 产物、`vendor/` 依赖和 `dist/` 发布文件。 |
 
 ## 构建
 
-使用 Swift 6 工具链。签名身份只需创建一次。重新打包前先退出正在运行的 VoxInput。
+| 版本 | 固定运行路径 | Bundle ID |
+| --- | --- | --- |
+| VoxInput 开发版 | `~/Applications/VoxInput 开发版.app` | `local.audio-input.phase1-check` |
+| VoxInput 正式版 | `/Applications/VoxInput.app` | `local.audio-input` |
+
+使用 Swift 6 工具链。第一次准备依赖和签名身份。已有 `AudioInput Local Signing` 证书时，签名脚本会复用它。
 
 ```sh
 sh scripts/setup.sh
 sh scripts/create-signing-identity.sh
-sh scripts/build-app.sh
-.build/VoxInput.app/Contents/MacOS/VoxInput --self-check
 ```
 
-`scripts/setup.sh` 把默认 SenseVoice ONNX 模型放到 `~/Library/Application Support/audio_input/models/sensevoice-small`。`scripts/create-signing-identity.sh` 创建的证书名称是 `AudioInput Local Signing`。若本机有多份签名身份，可把 `AUDIO_INPUT_SIGNING_IDENTITY` 设为要使用的证书 SHA-1 指纹。
+每次开发验证先退出正在运行的开发版。
 
-为了让旧的命令行路径仍然可用，构建脚本会在 `.build/AudioInput.app` 建立指向 `VoxInput.app` 的符号链接，并在包内的 `Contents/MacOS/AudioInput` 指向 `VoxInput`。用 `swift build` 得到调试二进制后，可再运行 `sh scripts/link-legacy-cli.sh`，让对应产品目录中的 `AudioInput` 指向 `VoxInput`。不会生成第二份签名包。
+```sh
+sh scripts/build-app.sh
+"$HOME/Applications/VoxInput 开发版.app/Contents/MacOS/VoxInput" --self-check
+open "$HOME/Applications/VoxInput 开发版.app"
+```
 
-如果要用本地构建替换已安装的 AudioInput.app，先退出正在运行的本应用，再用 `VoxInput.app` 替换「应用程序」里的旧包，不要同时保留两个。两者的 Bundle ID 都是 `local.audio-input`。构建脚本不会删除或移动 `/Applications` 中已有的应用。设置、模型目录和凭据会沿用原来的位置。显示名和安装路径变化后，不能保证系统不会再次询问麦克风、辅助功能或输入监控权限。这条升级路径尚未按发行安装步骤单独实测。
+开发版沿用原「VoxInput 验证版」的 Bundle ID。日常调试、Gemini 验证和 Codex 上下文探针都使用这一个应用。两个版本的偏好设置分开，模型和服务配置共用 `~/Library/Application Support/audio_input/`。可用 `sh scripts/setup.sh --model` 安装默认 SenseVoice ONNX 模型。测试全局快捷键时只运行要验证的版本。
+
+首次启动时，在「隐私与安全」按提示授权麦克风和辅助功能。辅助功能在新版 macOS 中显示为「设备控制和数据访问」。使用单独 Command 快捷键时，若应用提示需要输入监控，再到对应页面授权。旧实验包停用后，可按各自的 Bundle ID 清理授权，例如 `tccutil reset All local.audio-input.gemini-test`。日常重建复用固定路径、Bundle ID 和同一张签名证书。 [Apple 签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)
 
 ## 制作磁盘映像
 
-先完成 `scripts/build-app.sh`，再运行：
+打包命令独立构建并自检正式版。
 
 ```sh
 sh scripts/package-dmg.sh
+(cd .build/dist && shasum -a 256 -c VoxInput-0.4.0-macOS-arm64.dmg.sha256)
 ```
 
-脚本会在 `.build/` 下生成 `VoxInput-0.4.0-macOS-arm64.dmg` 和同名的 `.sha256` 文件。映像里包含 `VoxInput.app`、指向「应用程序」的符号链接，以及第三方许可证。版本号从 `scripts/Info.plist` 读取。更早的预发行资产仍使用 `AudioInput-*.dmg` 这个文件名，并保留在对应的 GitHub Release 中。
+磁盘映像和对应的 `.sha256` 文件生成在 `.build/dist/`。版本号来自 `scripts/resources/Info.plist`。安装或升级时，先退出已安装的正式版，再从磁盘映像把 `VoxInput.app` 拖到「应用程序」并替换原文件。更早的预发行资产 `AudioInput-*.dmg` 保留在对应的 GitHub Release 中。
 
 ## 命令行
 
@@ -46,7 +67,7 @@ VoxInput --verify-coreml SHORT_WAV LONG_WAV
 
 ```sh
 AUDIO_INPUT_LOCAL_MODEL=qwen3-asr-0.6b-int8 \
-  .build/VoxInput.app/Contents/MacOS/VoxInput --transcribe-batch first.wav second.wav
+  "$HOME/Applications/VoxInput 开发版.app/Contents/MacOS/VoxInput" --transcribe-batch first.wav second.wav
 ```
 
 `--verify-coreml` 通过听写控制器复测预热期间出字、Core ML 就绪后出字，以及 120 秒转写。短句需包含「你好」。长音频为正好 120 秒，且末尾为「你好」。
@@ -60,10 +81,10 @@ AUDIO_INPUT_LOCAL_MODEL=qwen3-asr-0.6b-int8 \
 - `AUDIO_INPUT_LOCAL_MODEL`：本地模型标识。可选 `sensevoice-small-coreml-int8`、`sensevoice-small` 或 `qwen3-asr-0.6b-int8`。
 - `AUDIO_INPUT_MODEL_DIR`：自定义模型目录。`--transcribe` 也可以把目录作为第二个参数传入。
 - `AUDIO_INPUT_USE_ITN`：设为 `0` 时关闭 SenseVoice 的 ITN。
-- `AUDIO_INPUT_SOURCE`：`--transcribe` 的识别来源。可选 `local`、`plan`、`pay-as-you-go` 或 `deepseek`。默认 `local`。
-- `AUDIO_INPUT_SIGNING_IDENTITY`：打包时所使用证书的 SHA-1 指纹。
+- `AUDIO_INPUT_SOURCE`：`--transcribe` 的识别来源。可选 `local`、`plan`、`pay-as-you-go`、`deepseek` 或 `gemini`。默认 `local`。
+- `AUDIO_INPUT_SIGNING_IDENTITY`：构建和打包所用证书的 SHA-1 指纹。若有多张同名证书，用此变量指定之前使用的证书。
 
-当 `AUDIO_INPUT_SOURCE` 不是 `local` 时，`--transcribe` 还会读取对应云端凭证。千问使用 `DASHSCOPE_API_KEY_PLAN`、`DASHSCOPE_API_KEY`、`DASHSCOPE_ASR_BASE_URL`、`DASHSCOPE_BASE_URL_PLAN`、`DASHSCOPE_BASE_URL`，以及可选的 `DASHSCOPE_ASR_MODELS`。DeepSeek 使用 `DEEPSEEK_API_KEY`。不要把这些值写入文档或提交到仓库。
+当 `AUDIO_INPUT_SOURCE` 不是 `local` 时，`--transcribe` 还会读取对应云端凭证。千问使用 `DASHSCOPE_API_KEY_PLAN`、`DASHSCOPE_API_KEY`、`DASHSCOPE_ASR_BASE_URL`、`DASHSCOPE_BASE_URL_PLAN`、`DASHSCOPE_BASE_URL`，以及可选的 `DASHSCOPE_ASR_MODELS`。DeepSeek 使用 `DEEPSEEK_API_KEY`。Gemini 使用 `GEMINI_API_KEY` 和可选的 `GEMINI_ASR_MODELS`，默认模型为 `gemini-3.5-transcribe`。把凭据放在本机配置并传给进程。
 
 ## 验证
 
@@ -80,7 +101,7 @@ AUDIO_INPUT_LOCAL_MODEL=qwen3-asr-0.6b-int8 \
 v0.4.0（`66dcf3c`）已对写入后的文本读回做了限时轮询。这轮加强写入前的校验时，设置选区后立即只读一次。若辅助功能暂时仍返回旧选区或空值，替换就提前退出。稍后生效的选区会留下高亮。同样的时序问题出现在了写入前，原有的写后延迟测试覆盖不到这一步。早期日志把写前校验失败和写入失败合并为 `text-write-failed`，只能定位到回写阶段。
 
 - 写入前和写入后都需要确认。请求选中原文一次，在限时等待期间继续核对焦点、内容和范围。读回匹配后才写入。检测到其他选区时停止。中止后，仅在原输入框、原内容和本次选区仍匹配时恢复先前的选区。
-- 修改任何写回路径时，运行最终签名包的 `--self-check`。保留首次读回旧选区、下一次读到正确选区的用例，断言只写入一次。另核对超时、取消清理、等待期间改选，以及旧任务的清理无法覆盖新任务。 [写回自检](../Sources/AudioInput/InsertionSafety.swift) · [取消与重试自检](../Sources/AudioInput/SupplementRecognition.swift)
+- 修改任何写回路径时，运行最终签名包的 `--self-check`。保留首次读回旧选区、下一次读到正确选区的用例，断言只写入一次。另核对超时、取消清理、等待期间改选，以及旧任务的清理无法覆盖新任务。 [写回自检](../Sources/AudioInput/Insertion/InsertionSafety.swift) · [取消与重试自检](../Sources/AudioInput/Enhancement/SupplementRecognition.swift)
 - 实机从固定路径启动验证包并确认辅助功能授权。在 Codex 草稿中，用本地模型听写一段可稳定产生不同增强文本的样例，保留前后文字，等原文输入后双击。检查增强文本只出现一次、光标收起、前后文字完整。此次复测成功，直接写入和定向粘贴回退均记录了 `confirmation=confirmed`。
 
 ### 普通听写重复粘贴与原位置未确认

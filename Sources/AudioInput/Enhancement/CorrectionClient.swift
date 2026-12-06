@@ -13,12 +13,6 @@ struct CorrectionClient {
         只返回一个 JSON 对象，唯一键是 text，值是完整的纠错文本。不要用 Markdown 围栏或附加说明。
         """
 
-    private struct Request: Encodable {
-        let model: String
-        let messages: [[String: String]]
-        let stream = false
-    }
-
     private struct Input: Encodable {
         let transcript: String
         let dictionary: [DictionaryEntry]?
@@ -36,22 +30,47 @@ struct CorrectionClient {
             struct Message: Decodable {
                 let content: String?
                 let refusal: String?
+                let reasoning_content: String?
             }
             let finish_reason: String?
             let message: Message
         }
+        struct Usage: Decodable {
+            struct Details: Decodable { let reasoning_tokens: Int? }
+            let completion_tokens_details: Details?
+        }
         let choices: [Choice]
+        let usage: Usage?
+    }
+
+    private struct GeminiResponse: Decodable {
+        struct Candidate: Decodable {
+            struct Content: Decodable {
+                struct Part: Decodable {
+                    let text: String?
+                    let thought: Bool?
+                }
+                let parts: [Part]
+            }
+            let finishReason: String?
+            let content: Content?
+        }
+        let candidates: [Candidate]
     }
 
     private let model: String
     private let key: String
     private let endpoint: URL
+    private let thinking: CorrectionProvider.Thinking
+    private let isGemini: Bool
     private let session: URLSession
 
-    init(provider: CorrectionProvider, model: String, session: URLSession? = nil) throws {
+    init(provider: CorrectionProvider, session: URLSession? = nil) throws {
         let provider = try provider.validated()
-        guard provider.models.contains(model) else { throw AudioInputError("请先选择已保存的纠错模型。") }
-        self.model = model
+        let preset = try provider.preset
+        model = preset.id
+        thinking = preset.thinking
+        isGemini = provider.kind == .gemini
         key = provider.key
         endpoint = try provider.endpoint()
         let configuration = URLSessionConfiguration.ephemeral
@@ -65,15 +84,35 @@ struct CorrectionClient {
         let encoder = JSONEncoder()
         let input = try encoder.encode(Input(transcript: transcript, dictionary: dictionary.isEmpty ? nil : dictionary,
                                              memory: memory.flatMap { CorrectionMemory.hasContent($0) ? $0 : nil }))
-        let body = try encoder.encode(Request(model: model, messages: [
-            ["role": "system", "content": Self.instructions],
-            ["role": "user", "content": String(decoding: input, as: UTF8.self)],
-        ]))
+        let content = String(decoding: input, as: UTF8.self)
+        var payload: [String: Any]
+        if let level = thinking.geminiLevel {
+            payload = [
+                "systemInstruction": ["parts": [["text": Self.instructions]]],
+                "contents": [["role": "user", "parts": [["text": content]]]],
+                "generationConfig": ["thinkingConfig": ["thinkingLevel": level]],
+            ]
+        } else {
+            payload = [
+                "model": model, "stream": false,
+                "messages": [["role": "system", "content": Self.instructions], ["role": "user", "content": content]],
+            ]
+            switch thinking {
+            case .nonThinking, .geminiLow, .geminiMinimal: break
+            case .enableThinkingOff: payload["enable_thinking"] = false
+            case .thinkingDisabled: payload["thinking"] = ["type": "disabled"]
+            case .reasoningEffortNone: payload["reasoning_effort"] = "none"
+            case .reasoningEffortMinimal: payload["reasoning_effort"] = "minimal"
+            case .reasoningEffortLow: payload["reasoning_effort"] = "low"
+            }
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
         guard body.count <= Self.requestLimit else { throw AudioInputError("纠错请求超过大小上限。") }
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if isGemini { request.setValue(key, forHTTPHeaderField: "x-goog-api-key") }
+        else { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
@@ -98,20 +137,34 @@ struct CorrectionClient {
             throw AudioInputError("无法连接纠错服务。请检查网络和 Base URL。")
         }
         try Task.checkCancellation()
-        return try Self.parse(data)
+        return try parse(data)
     }
 
-    private static func parse(_ data: Data) throws -> String {
+    private func parse(_ data: Data) throws -> String {
         let decoder = JSONDecoder()
-        guard let choice = (try? decoder.decode(Response.self, from: data))?.choices.first,
-              choice.finish_reason == "stop", choice.message.refusal?.isEmpty != false,
-              let output = choice.message.content,
+        let output: String?
+        if isGemini {
+            let candidate = (try? decoder.decode(GeminiResponse.self, from: data))?.candidates.first
+            output = candidate?.finishReason == "STOP"
+                ? candidate?.content?.parts.filter { $0.thought != true }.compactMap(\.text).joined() : nil
+        } else {
+            let response = try? decoder.decode(Response.self, from: data)
+            let choice = response?.choices.first
+            let reason = choice?.message.reasoning_content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let reasoningTokens = response?.usage?.completion_tokens_details?.reasoning_tokens ?? 0
+            if !thinking.isMinimum && (!reason.isEmpty || reasoningTokens > 0) {
+                throw AudioInputError("纠错服务启用了思考。请检查模型的思考设置。")
+            }
+            output = choice?.finish_reason == "stop" && choice?.message.refusal?.isEmpty != false
+                ? choice?.message.content : nil
+        }
+        guard let output,
               let object = try? decoder.decode([String: String].self, from: Data(output.utf8)),
               object.count == 1, let raw = object["text"] else {
             throw AudioInputError("纠错模型未返回完整的文字结果。")
         }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.utf8.count <= textLimit else {
+        guard !text.isEmpty, text.utf8.count <= Self.textLimit else {
             throw AudioInputError("纠错结果为空或超过大小上限。")
         }
         return text
@@ -121,7 +174,7 @@ struct CorrectionClient {
         let reason = switch status {
         case 401, 403: "请检查 API Key 和模型访问权限。"
         case 402, 429: "请检查套餐额度、余额或调用频率。"
-        case 400, 404: "请检查模型 ID 和 Base URL。"
+        case 400, 404: "请检查服务商地址或更新 VoxInput。"
         default: "请检查服务状态后重试。"
         }
         return AudioInputError("纠错请求失败（HTTP \(status)）。\(reason)")

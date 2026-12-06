@@ -12,12 +12,16 @@ let libraries = [
 let package = Package(
     name: "VoxInput",
     platforms: [.macOS(.v13)],
+    dependencies: [
+        .package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2"),
+    ],
     targets: [
         .systemLibrary(name: "CSherpaOnnx"),
         .executableTarget(
             name: "VoxInput",
-            dependencies: ["CSherpaOnnx"],
+            dependencies: ["CSherpaOnnx", .product(name: "Yams", package: "Yams")],
             path: "Sources/AudioInput",
+            resources: [.copy("Resources/correction-models.yaml")],
             linkerSettings: [
                 .unsafeFlags(libraries.flatMap { ["-Xlinker", "\(sherpaLib)/lib\($0).a"] }),
                 .linkedLibrary("c++"),

@@ -45,6 +45,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             case .plan: "Token Plan"
             case .payAsYouGo: "按量付费"
             case .deepSeek: "DeepSeek"
+            case .gemini: "Gemini"
             }
         }, trackingMode: .selectOne, target: nil, action: nil
     )
@@ -53,7 +54,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private let itn = NSButton(checkboxWithTitle: "启用数字格式化和标点（ITN）", target: nil, action: nil)
     private let key = NSSecureTextField()
     private let base = NSTextField()
-    private let cloudModel = NSTextField(labelWithString: "模型  \(QwenRecognizer.defaultModel)")
+    private let cloudModel = NSTextField(labelWithString: "")
     private let message = NSTextField(wrappingLabelWithString: "")
     private let localTestMessage = NSTextField(wrappingLabelWithString: "")
     private let modelStatus = NSTextField(wrappingLabelWithString: "")
@@ -70,8 +71,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private let enhancementStatus = NSTextField(wrappingLabelWithString: "")
     private let enhancementGesture = NSTextField(wrappingLabelWithString: "")
     private let enableCorrection = NSButton(checkboxWithTitle: "启用大模型纠错", target: nil, action: nil)
-    private let correctionModel = NSPopUpButton()
-    private let configureCorrection = NSButton(title: "管理模型…", target: nil, action: nil)
+    private let correctionProvider = NSPopUpButton()
+    private let configureCorrection = NSButton(title: "管理服务商…", target: nil, action: nil)
     private let correctionStatus = NSTextField(wrappingLabelWithString: "")
     private let correctionSettings: CorrectionSettingsView
     private let useDictionary = NSButton(checkboxWithTitle: "使用词典", target: nil, action: nil)
@@ -113,7 +114,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private var downloadedBytes: Int64 = 0
     private var verifyingDownload = false
     private var pasteMonitor: Any?
-    var isEditing: Bool { window?.isKeyWindow == true || window?.attachedSheet?.isKeyWindow == true }
+    var isEditing: Bool {
+        guard let window else { return false }
+        return window.isKeyWindow || NSApp.keyWindow?.sheetParent === window
+    }
 
     init(model: LocalModel, preferences: UserDefaults, mode initialMode: Configuration.Mode, useITN: Bool,
          recognizeLocal: @escaping ([Float]) async throws -> String,
@@ -177,10 +181,10 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         configureServices.action = #selector(configureEnhancementService)
         enableCorrection.target = self
         enableCorrection.action = #selector(changeEnhancement(_:))
-        correctionModel.target = self
-        correctionModel.action = #selector(changeEnhancement(_:))
-        correctionModel.setAccessibilityLabel("当前纠错模型")
-        correctionModel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        correctionProvider.target = self
+        correctionProvider.action = #selector(changeEnhancement(_:))
+        correctionProvider.setAccessibilityLabel("当前纠错服务商")
+        correctionProvider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         configureCorrection.target = self
         configureCorrection.action = #selector(openCorrectionSettings)
         useDictionary.target = self
@@ -197,15 +201,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         editShortcut.action = #selector(editHotKey)
         for label in [enhancementStatus, enhancementGesture, correctionStatus, dictionaryStatus, memoryStatus, activeSourceLabel] {
             label.textColor = .secondaryLabelColor
-        }
-        key.setAccessibilityLabel("API Key")
-        base.setAccessibilityLabel("Base URL")
-        for field in [key, base] {
-            field.usesSingleLineMode = true
-            field.cell?.isScrollable = true
-            field.isAutomaticTextCompletionEnabled = false
-            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
         cloudModel.textColor = .secondaryLabelColor
         for label in [message, localTestMessage] {
@@ -231,14 +226,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             button.target = self
             button.action = action
         }
-        let keyLabel = NSTextField(labelWithString: "API Key")
-        let baseLabel = NSTextField(labelWithString: "Base URL")
-        let form = NSGridView(views: [[keyLabel, key], [baseLabel, base]])
-        form.columnSpacing = 12
-        form.rowSpacing = 10
-        form.column(at: 0).width = max(keyLabel.intrinsicContentSize.width, baseLabel.intrinsicContentSize.width)
-        form.column(at: 0).xPlacement = .trailing
-        form.column(at: 1).xPlacement = .fill
+        let form = NSGridView(settingsFields: [("Base URL", base), ("API Key", key)])
         let actions = NSStackView(views: [test, save])
         actions.spacing = 8
 
@@ -266,7 +254,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         serviceRow.spacing = 8
         let retention = NSTextField(wrappingLabelWithString: "启用后，新录制的本地听写音频在内存中保留 5 分钟。")
         retention.textColor = .secondaryLabelColor
-        let correctionRow = NSStackView(views: [NSTextField(labelWithString: "纠错模型"), correctionModel, configureCorrection])
+        let correctionRow = NSStackView(views: [NSTextField(labelWithString: "纠错服务商"), correctionProvider, configureCorrection])
         correctionRow.spacing = 8
         let dictionaryRow = NSStackView(views: [useDictionary, manageDictionary])
         dictionaryRow.spacing = 8
@@ -298,7 +286,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         ])
         installPages(in: window)
         refreshRerecognitionServices()
-        refreshCorrectionModels()
+        refreshCorrectionProviders()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -423,10 +411,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         guard pasteMonitor == nil else { return }
         // In a menu-bar app, Command-V does not always reach the Edit menu.
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let window = self.window, (event.window ?? NSApp.keyWindow) === window,
+            guard let self, let window = self.window, let target = event.window ?? NSApp.keyWindow,
+                  target.isKeyWindow, target === window || target.sheetParent === window,
                   event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                   event.charactersIgnoringModifiers?.lowercased() == "v",
-                  let editor = window.firstResponder as? NSText,
+                  let editor = target.firstResponder as? NSText,
                   editor === self.key.currentEditor() || editor === self.base.currentEditor()
                       || self.correctionSettings.handlesPaste(in: editor)
                       || self.dictionarySettings.handlesPaste(in: editor)
@@ -434,11 +423,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             editor.paste(nil)
             return nil
         }
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
-        pasteMonitor = nil
     }
 
     func update(source: Configuration.Source, shortcut: String, enhancement: EnhancementSettings,
@@ -451,20 +435,20 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         shortcutLabel.setAccessibilityLabel("当前快捷键，\(HotKey.displayName(shortcut, spoken: true))")
         editShortcut.isEnabled = editable
         let refreshASR = self.enhancement.cloudASRSource != enhancement.cloudASRSource || self.cloudSources != cloudSources
-        let refreshCorrection = self.enhancement.correctionModel != enhancement.correctionModel
+        let refreshCorrection = self.enhancement.correctionProviderID != enhancement.correctionProviderID
             || self.correctionProviders != correctionProviders
         self.enhancement = enhancement
         self.cloudSources = cloudSources
         self.correctionProviders = correctionProviders
         self.correctionProfilesError = correctionProfilesError
         if refreshASR { refreshRerecognitionServices() }
-        if refreshCorrection { refreshCorrectionModels() }
+        if refreshCorrection { refreshCorrectionProviders() }
         correctionSettings.update(providers: correctionProviders, loadError: correctionProfilesError, editable: editable)
         dictionarySettings.update(entries: dictionaryEntries, loadError: dictionaryError, editable: editable)
         memorySettings.update(content: memory, loadError: memoryError, editable: editable)
         enableCorrection.state = enhancement.correctionEnabled ? .on : .off
         enableCorrection.isEnabled = editable
-        correctionModel.isEnabled = editable && correctionModel.numberOfItems > 1
+        correctionProvider.isEnabled = editable && correctionProvider.numberOfItems > 1
         configureCorrection.isEnabled = editable
         useDictionary.state = enhancement.dictionaryEnabled ? .on : .off
         useDictionary.isEnabled = editable && enhancement.correctionEnabled
@@ -518,13 +502,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         save.title = selectOnSave == source ? "保存并切换" : "保存"
         key.stringValue = ""
         base.stringValue = source.defaultBaseURL
-        base.isEditable = source != .deepSeek
+        base.isEditable = source == .plan || source == .payAsYouGo
+        base.toolTip = base.isEditable ? nil : base.stringValue
+        cloudModel.stringValue = "模型  \(source == .gemini ? GeminiRecognizer.defaultModel : QwenRecognizer.defaultModel)"
         cloudModel.isHidden = source == .deepSeek
-        message.stringValue = source == .deepSeek ? "测试会向 DeepSeek 发送一段示例音频。" : "测试会发送一段示例音频。"
+        message.stringValue = "测试会向\(source.title)发送一段示例音频。"
         do {
             if let profile = try cloudDrafts[source] ?? CloudProfile.load(source) {
                 key.stringValue = profile.key
-                if source != .deepSeek { base.stringValue = profile.baseURL }
+                if base.isEditable { base.stringValue = profile.baseURL }
             }
         } catch {
             message.stringValue = error.localizedDescription
@@ -557,7 +543,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         case enableCorrection: next.correctionEnabled = enableCorrection.state == .on
         case useDictionary: next.dictionaryEnabled = useDictionary.state == .on
         case useMemory: next.memoryEnabled = useMemory.state == .on
-        case correctionModel: next.correctionModel = correctionModel.selectedItem?.representedObject as? CorrectionSelection
+        case correctionProvider: next.correctionProviderID = correctionProvider.selectedItem?.representedObject as? UUID
         default: return
         }
         onEnhancementChange(next)
@@ -596,18 +582,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         rerecognitionService.selectItem(at: selectedIndex)
     }
 
-    private func refreshCorrectionModels() {
-        correctionModel.removeAllItems()
-        correctionModel.addItem(withTitle: "选择模型")
+    private func refreshCorrectionProviders() {
+        correctionProvider.removeAllItems()
+        correctionProvider.addItem(withTitle: "选择服务商")
         var selectedIndex = 0
         for provider in correctionProviders {
-            for model in provider.models {
-                let choice = CorrectionSelection(providerID: provider.id, modelID: model)
-                correctionModel.addChoice("\(provider.name) · \(model)", value: choice)
-                if choice == enhancement.correctionModel { selectedIndex = correctionModel.numberOfItems - 1 }
-            }
+            correctionProvider.addChoice(provider.name, value: provider.id)
+            if provider.id == enhancement.correctionProviderID { selectedIndex = correctionProvider.numberOfItems - 1 }
         }
-        correctionModel.selectItem(at: selectedIndex)
+        correctionProvider.selectItem(at: selectedIndex)
     }
 
     private func refreshEnhancementStatus() {
@@ -620,14 +603,14 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         }
         if let correctionProfilesError {
             correctionStatus.stringValue = correctionProfilesError
-        } else if let choice = enhancement.correctionModel, let provider = correctionProviders.first(where: { $0.contains(choice) }),
-           let host = (try? provider.endpoint())?.host {
+        } else if let id = enhancement.correctionProviderID, let provider = correctionProviders.first(where: { $0.id == id }),
+                  let host = (try? provider.endpoint())?.host {
             var data = ["转写"]
             if enhancement.usesDictionary && dictionarySettings.hasSavedEntries { data.append("词典") }
             if enhancement.usesMemory && memorySettings.hasSavedContent { data.append("Memory") }
             correctionStatus.stringValue = "\(data.joined(separator: "、"))将发送至\(provider.name)（\(host)）。"
         } else {
-            correctionStatus.stringValue = "待配置。请保存服务商配置，再选择一个纠错模型。"
+            correctionStatus.stringValue = "待配置。请选择已保存的纠错服务商。"
         }
         dictionaryStatus.isHidden = !enhancement.usesDictionary || dictionarySettings.hasSavedEntries
         dictionaryStatus.stringValue = dictionarySettings.loadError == nil ? "待配置。请添加词条。" : "词典读取失败。"
@@ -854,9 +837,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = nil
         cancelTest()
         correctionSettings.resetDrafts()
-        dictionarySettings.resetDrafts()
+        dictionarySettings.cancelEditing()
         memorySettings.resetDrafts()
         cloudDrafts.removeAll()
         key.stringValue = ""
@@ -866,4 +851,25 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
 
 private final class SettingsDocumentView: NSView {
     override var isFlipped: Bool { true }
+}
+
+extension NSGridView {
+    convenience init(settingsFields: [(String, NSTextField)]) {
+        let rows: [[NSView]] = settingsFields.map { title, field in
+            field.setAccessibilityLabel(title)
+            field.usesSingleLineMode = true
+            field.cell?.isScrollable = true
+            field.isAutomaticTextCompletionEnabled = false
+            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            return [NSTextField(labelWithString: title), field]
+        }
+        self.init(views: rows)
+        columnSpacing = 12
+        rowSpacing = 10
+        rowAlignment = .firstBaseline
+        column(at: 0).width = 80
+        column(at: 0).xPlacement = .leading
+        column(at: 1).xPlacement = .fill
+    }
 }

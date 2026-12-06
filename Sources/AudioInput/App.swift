@@ -50,6 +50,12 @@ final class App: NSObject, NSApplicationDelegate {
 
     static func main() {
         let arguments = CommandLine.arguments
+        #if VOXINPUT_DEV
+        if arguments.dropFirst().first == "--codex-context-probe" {
+            CodexContextProbe.run(Array(arguments.dropFirst(2)))
+            return
+        }
+        #endif
         if arguments.count > 1 {
             Task {
                 do {
@@ -91,6 +97,10 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     private static func runCommand(_ arguments: [String]) async throws {
+        if arguments.count == 2, arguments[1] == "--dictionary-ui-check" {
+            try DictionarySettingsView.selfCheck()
+            return
+        }
         if arguments.count == 2, arguments[1] == "--self-check" {
             if Bundle.main.bundleURL.pathExtension == "app" {
                 guard let filename = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
@@ -183,7 +193,7 @@ final class App: NSObject, NSApplicationDelegate {
             try CommandGesture.selfCheck()
             print("Shortcut capture check passed.")
             try await QwenRecognizer.selfCheck()
-            print("Qwen and DeepSeek request and response checks passed.")
+            print("Qwen, DeepSeek and Gemini ASR request and response checks passed.")
             try StatusOverlayLayout.selfCheck()
             try ScreenGlowPolicy.selfCheck()
             try FeedbackPresenter.selfCheck()
@@ -261,7 +271,7 @@ final class App: NSObject, NSApplicationDelegate {
             return
         }
         guard (3...4).contains(arguments.count), command == "--transcribe" else {
-            throw AudioInputError("Usage: VoxInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, or --self-check")
+            throw AudioInputError("Usage: VoxInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, --self-check, or --dictionary-ui-check")
         }
         let samples = try LocalRecognizer.readWAV(arguments[2])
         let sourceName = env["AUDIO_INPUT_SOURCE"] ?? "local"
@@ -277,10 +287,14 @@ final class App: NSObject, NSApplicationDelegate {
         case Source.deepSeek.rawValue:
             print(try await DeepSeekRecognizer(key: env["DEEPSEEK_API_KEY"] ?? "").recognize(samples))
             return
+        case Source.gemini.rawValue:
+            print(try await GeminiRecognizer(key: env["GEMINI_API_KEY"] ?? "",
+                                             model: env["GEMINI_ASR_MODELS"] ?? GeminiRecognizer.defaultModel).recognize(samples))
+            return
         case "qwen": source = payKey?.hasPrefix("sk-sp-") == true ? .plan : .payAsYouGo
         case Source.plan.rawValue: source = .plan
         case Source.payAsYouGo.rawValue: source = .payAsYouGo
-        default: throw AudioInputError("Set AUDIO_INPUT_SOURCE to local, plan, pay-as-you-go or deepseek.")
+        default: throw AudioInputError("Set AUDIO_INPUT_SOURCE to local, plan, pay-as-you-go, deepseek or gemini.")
         }
         let key = source == .plan ? (planKey ?? payKey) : payKey
         let base = env["DASHSCOPE_ASR_BASE_URL"]
@@ -605,9 +619,9 @@ final class App: NSObject, NSApplicationDelegate {
                 }
                 if let error = self.correctionProfilesError { throw AudioInputError(error) }
                 self.correctionProviders = try CorrectionProvider.save(providers)
-                if let selected = self.enhancement.correctionModel,
-                   !self.correctionProviders.contains(where: { $0.contains(selected) }) {
-                    self.enhancement.correctionModel = nil
+                if let selected = self.enhancement.correctionProviderID,
+                   !self.correctionProviders.contains(where: { $0.id == selected }) {
+                    self.enhancement.correctionProviderID = nil
                     self.enhancement.save(in: self.preferences)
                 }
                 self.cancelSecondPress()
@@ -702,10 +716,9 @@ final class App: NSObject, NSApplicationDelegate {
         return service
     }
 
-    private var selectedCorrection: (provider: CorrectionProvider, model: String)? {
-        guard enhancement.correctionEnabled, let selection = enhancement.correctionModel,
-              let provider = correctionProviders.first(where: { $0.contains(selection) }) else { return nil }
-        return (provider, selection.modelID)
+    private var selectedCorrection: CorrectionProvider? {
+        guard enhancement.correctionEnabled, let id = enhancement.correctionProviderID else { return nil }
+        return correctionProviders.first { $0.id == id }
     }
 
     private func handleShortcut(pressed: Bool, controller: DictationController) {
@@ -786,10 +799,10 @@ final class App: NSObject, NSApplicationDelegate {
             return
         }
         let service = rerecognitionSource(for: take)
-        let model = selectedCorrection
+        let correction = selectedCorrection
         let dictionary = enhancement.usesDictionary ? dictionaryEntries : []
         let memory = enhancement.usesMemory && CorrectionMemory.hasContent(correctionMemory) ? correctionMemory : nil
-        guard service != nil || model != nil else {
+        guard service != nil || correction != nil else {
             refineStore.release(lease)
             return
         }
@@ -814,11 +827,11 @@ final class App: NSObject, NSApplicationDelegate {
             }
         } else { asr = nil }
         let correct: (@MainActor (String) async throws -> String)?
-        if let model {
+        if let correction {
             correct = { [weak self] text in
                 guard let self, self.refineStore.isValid(lease) else { throw CancellationError() }
-                self.feedback.present(.correcting(modelTitle: model.model), generation: session)
-                return try await CorrectionClient(provider: model.provider, model: model.model)
+                self.feedback.present(.correcting(modelTitle: try correction.preset.name), generation: session)
+                return try await CorrectionClient(provider: correction)
                     .correct(text, dictionary: dictionary, memory: memory)
             }
         } else { correct = nil }

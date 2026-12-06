@@ -1,3 +1,4 @@
+#if VOXINPUT_DEV
 import AppKit
 @preconcurrency import ApplicationServices
 import Carbon
@@ -415,13 +416,12 @@ private final class Probe {
     }
 }
 
-@main
-private enum Main {
+enum CodexContextProbe {
     @MainActor
-    static func main() {
+    static func run(_ arguments: [String]) {
         signal(SIGPIPE, SIG_IGN)
         do {
-            switch Array(CommandLine.arguments.dropFirst()) {
+            switch arguments {
             case []: try Probe().run()
             case ["--self-check"]: try selfCheck()
             default: throw ProbeError("用法：sh scripts/codex-context-probe/run.sh [--self-check]")
@@ -484,3 +484,4 @@ private enum Main {
         print("Codex context probe self-check passed.")
     }
 }
+#endif

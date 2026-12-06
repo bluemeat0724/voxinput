@@ -1,15 +1,15 @@
 import AppKit
 
 @MainActor
-final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
+final class CorrectionSettingsView: NSStackView {
     private let provider = NSPopUpButton()
     private let add = NSPopUpButton(frame: .zero, pullsDown: true)
     private let remove = NSButton(title: "移除", target: nil, action: nil)
     private let name = NSTextField()
     private let base = NSTextField()
     private let key = NSSecureTextField()
-    private let models = NSTextView()
-    private let testModel = NSPopUpButton()
+    private let model = NSTextField(wrappingLabelWithString: "")
+    private let thinking = NSTextField(labelWithString: "")
     private let policy = NSButton(title: "Token Plan 使用规范", target: nil, action: nil)
     private let test = NSButton(title: "测试纠错", target: nil, action: nil)
     private let save = NSButton(title: "保存更改", target: nil, action: nil)
@@ -33,9 +33,8 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
         provider.target = self
         provider.action = #selector(selectProvider)
         provider.setAccessibilityLabel("纠错服务商")
-        provider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         add.addItem(withTitle: "添加服务商…")
-        for kind in CorrectionProvider.Kind.allCases {
+        for kind in CorrectionProvider.Kind.supported {
             let item = NSMenuItem(title: kind.title, action: #selector(addProvider(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = kind.rawValue
@@ -50,51 +49,24 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
         }
         let providerRow = NSStackView(views: [provider, add, remove])
         providerRow.spacing = 8
+        providerRow.alignment = .firstBaseline
 
-        let names = ["服务商名称", "Base URL", "API Key"]
-        let fields: [NSTextField] = [name, base, key]
-        for (title, field) in zip(names, fields) {
-            field.setAccessibilityLabel(title)
-            field.usesSingleLineMode = true
-            field.cell?.isScrollable = true
-            field.isAutomaticTextCompletionEnabled = false
-            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        }
         base.placeholderString = "https://example.com/v1"
-        let labels = names.map(NSTextField.init(labelWithString:))
-        let form = NSGridView(views: zip(labels, fields).map { [$0.0, $0.1] })
-        form.columnSpacing = 12
-        form.rowSpacing = 10
-        form.column(at: 0).xPlacement = .trailing
-        form.column(at: 1).xPlacement = .fill
+        let form = NSGridView(settingsFields: [("服务商名称", name), ("Base URL", base), ("API Key", key)])
+        provider.cell?.lineBreakMode = .byTruncatingTail
+        provider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        thinking.textColor = .secondaryLabelColor
 
-        let modelScroll = NSScrollView()
-        modelScroll.borderType = .bezelBorder
-        modelScroll.hasVerticalScroller = true
-        modelScroll.autohidesScrollers = true
-        modelScroll.documentView = models
-        models.autoresizingMask = [.width]
-        models.isVerticallyResizable = true
-        models.textContainer?.widthTracksTextView = true
-        models.textContainerInset = NSSize(width: 5, height: 5)
-        models.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        models.isRichText = false
-        models.isAutomaticDashSubstitutionEnabled = false
-        models.isAutomaticQuoteSubstitutionEnabled = false
-        models.isAutomaticSpellingCorrectionEnabled = false
-        models.setAccessibilityLabel("模型 ID，每行一个")
-        models.delegate = self
-        testModel.setAccessibilityLabel("测试纠错使用的模型")
-        testModel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let actions = NSStackView(views: [testModel, test, save])
+        let actions = NSStackView(views: [test, save, policy])
         actions.spacing = 8
+        actions.alignment = .firstBaseline
         test.setAccessibilityHelp("发送一段内置示例，检查当前配置和模型。")
         test.toolTip = "发送内置示例文本。"
 
         editor.orientation = .vertical
         editor.alignment = .leading
         editor.spacing = 10
-        for control in [form, policy, NSTextField(labelWithString: "模型 ID（每行一个）"), modelScroll] {
+        for control in [form, model, thinking] {
             editor.addArrangedSubview(control)
         }
         message.textColor = .secondaryLabelColor
@@ -102,10 +74,10 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
         for control in [providerRow, editor, actions, message] { addArrangedSubview(control) }
         NSLayoutConstraint.activate([
             providerRow.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+            provider.widthAnchor.constraint(equalToConstant: 160),
             editor.widthAnchor.constraint(equalTo: widthAnchor),
             form.widthAnchor.constraint(equalTo: editor.widthAnchor),
-            modelScroll.heightAnchor.constraint(equalToConstant: 82),
-            modelScroll.widthAnchor.constraint(equalTo: editor.widthAnchor),
+            model.widthAnchor.constraint(equalTo: editor.widthAnchor),
             actions.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
             message.widthAnchor.constraint(equalTo: widthAnchor),
         ])
@@ -143,21 +115,16 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
     }
 
     func handlesPaste(in fieldEditor: NSText) -> Bool {
-        fieldEditor === models || [name, base, key].contains { fieldEditor === $0.currentEditor() }
+        [name, base, key].contains { fieldEditor === $0.currentEditor() }
     }
 
     private var selectedIndex: Int? { drafts.firstIndex { $0.id == selection } }
-    private var modelIDs: [String] {
-        models.string.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-    }
-
     private func keepDraft() {
         guard let selectedIndex else { return }
         window?.makeFirstResponder(nil)
         drafts[selectedIndex].name = name.stringValue
         drafts[selectedIndex].baseURL = base.stringValue
         drafts[selectedIndex].key = key.stringValue
-        drafts[selectedIndex].models = modelIDs
     }
 
     @objc private func selectProvider() {
@@ -172,7 +139,7 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
         guard let raw = item.representedObject as? String, let kind = CorrectionProvider.Kind(rawValue: raw) else { return }
         keepDraft()
         cancelTest()
-        let added = CorrectionProvider(kind: kind, name: kind == .custom ? "" : kind.title, baseURL: kind.defaultBaseURL)
+        let added = CorrectionProvider(kind: kind, name: kind.title, baseURL: kind.defaultBaseURL)
         drafts.append(added)
         selection = added.id
         message.stringValue = ""
@@ -207,10 +174,11 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
 
     @objc private func testCorrection() {
         keepDraft()
-        guard let selectedIndex, let model = testModel.selectedItem?.title else { return }
+        guard let selectedIndex else { return }
         do {
-            let client = try CorrectionClient(provider: drafts[selectedIndex], model: model)
-            message.stringValue = "正在测试 \(model)…"
+            let draft = drafts[selectedIndex]
+            let client = try CorrectionClient(provider: draft)
+            message.stringValue = "正在测试 \(try draft.preset.name)…"
             testTask = Task { [weak self] in
                 let start = ContinuousClock.now
                 let result: String
@@ -229,26 +197,6 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
         refreshControls()
     }
 
-    func textDidChange(_ notification: Notification) { refreshTestModels() }
-
-    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        switch commandSelector {
-        case #selector(NSResponder.insertTab(_:)): window?.selectNextKeyView(textView)
-        case #selector(NSResponder.insertBacktab(_:)): window?.selectPreviousKeyView(textView)
-        default: return false
-        }
-        return true
-    }
-
-    private func refreshTestModels() {
-        let current = testModel.selectedItem?.title
-        testModel.removeAllItems()
-        testModel.addItems(withTitles: modelIDs)
-        if let current { testModel.selectItem(withTitle: current) }
-        if testModel.indexOfSelectedItem == -1, testModel.numberOfItems > 0 { testModel.selectItem(at: 0) }
-        refreshControls()
-    }
-
     private func refreshProviders() {
         if selectedIndex == nil { selection = drafts.first?.id }
         provider.removeAllItems()
@@ -261,26 +209,29 @@ final class CorrectionSettingsView: NSStackView, NSTextViewDelegate {
         name.stringValue = selected?.name ?? ""
         base.stringValue = selected?.baseURL ?? ""
         key.stringValue = selected?.key ?? ""
-        models.string = selected?.models.joined(separator: "\n") ?? ""
+        let preset = try? selected?.preset
+        model.stringValue = preset.map { "模型  \($0.name)" } ?? ""
+        model.toolTip = preset?.id
+        thinking.stringValue = preset.map { "思考  \($0.thinking.title)" } ?? ""
         policy.isHidden = selected?.kind != .tokenPlan
-        refreshTestModels()
+        refreshControls()
     }
 
     private func refreshControls() {
         let canEdit = editable && loadError == nil
         let testing = testTask != nil
+        let draft = selectedIndex.map { drafts[$0] }
         editor.isHidden = selection == nil
         provider.isEnabled = !drafts.isEmpty
+        provider.toolTip = draft?.name
         add.isEnabled = canEdit
         remove.isEnabled = canEdit && selection != nil
         name.isEnabled = canEdit && !testing
         base.isEnabled = name.isEnabled
-        base.isEditable = selectedIndex.map { drafts[$0].kind != .deepSeek } ?? false
+        base.isEditable = draft.map { $0.kind != .deepSeek && $0.kind != .gemini } ?? false
+        base.toolTip = base.isEditable ? nil : draft?.baseURL
         key.isEnabled = name.isEnabled
-        models.isEditable = canEdit && !testing
-        testModel.isEnabled = canEdit && !testing && testModel.numberOfItems > 0
-        test.isEnabled = testModel.isEnabled
-        testModel.isHidden = selection == nil
+        test.isEnabled = canEdit && !testing && draft != nil
         test.isHidden = selection == nil
         save.isEnabled = canEdit && !testing && (selection != nil || drafts != saved)
         save.isHidden = drafts.isEmpty && saved.isEmpty
