@@ -1,4 +1,4 @@
-VoxInput 0.6.0 third-party notices
+VoxInput 0.7.0 third-party notices
 
 VoxInput includes code from the following components:
 - sherpa-onnx v2.0.1 (Apache-2.0): https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.1
