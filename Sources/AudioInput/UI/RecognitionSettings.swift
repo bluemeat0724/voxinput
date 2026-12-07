@@ -5,15 +5,15 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private typealias Source = Configuration.Source
     private typealias Recognize = ([Float]) async throws -> String
 
-    private enum Page: Int, CaseIterable {
-        case general, recognition, enhancement, correction, dictionary, memory, about
+    enum Page: Int, CaseIterable {
+        case general, services, enhancement, rewrite, dictionary, memory, about
 
         var title: String {
             switch self {
             case .general: "通用"
-            case .recognition: "语音识别"
+            case .services: "模型服务"
             case .enhancement: "双击增强"
-            case .correction: "纠错模型"
+            case .rewrite: "双击改写"
             case .dictionary: "词典"
             case .memory: "Memory"
             case .about: "关于"
@@ -23,9 +23,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         var symbol: String {
             switch self {
             case .general: "gearshape"
-            case .recognition: "waveform"
+            case .services: "cpu"
             case .enhancement: "arrow.triangle.2.circlepath"
-            case .correction: "text.magnifyingglass"
+            case .rewrite: "wand.and.stars"
             case .dictionary: "book"
             case .memory: "text.alignleft"
             case .about: "info.circle"
@@ -33,12 +33,46 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         }
     }
 
+    enum ServiceSection: Int, CaseIterable {
+        case asr, llm
+
+        var title: String {
+            switch self {
+            case .asr: "ASR 语音识别"
+            case .llm: "LLM 大模型"
+            }
+        }
+    }
+
+    enum Destination: Equatable {
+        case current
+        case asr(Configuration.Source, selectAfterSave: Bool = false)
+        case llm
+        case rewrite
+
+        var route: (page: Page, section: ServiceSection?)? {
+            switch self {
+            case .current: nil
+            case .asr: (.services, .asr)
+            case .llm: (.services, .llm)
+            case .rewrite: (.rewrite, nil)
+            }
+        }
+    }
+
+    nonisolated static let defaultPage = Page.general
+
     private let sidebar = NSTableView()
     private let scroll = NSScrollView()
     private var pages: [NSStackView] = []
-    private var page = Page.enhancement
-    private let shortcutLabel = NSTextField(labelWithString: "")
-    private let editShortcut = NSButton(title: "修改快捷键…", target: nil, action: nil)
+    private var page = defaultPage
+    private let generalSettings: GeneralSettingsView
+    private let serviceTabs = NSSegmentedControl(
+        labels: ServiceSection.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil
+    )
+    private let asrSection = NSStackView()
+    private let llmSection = NSStackView()
+    private var serviceSection = ServiceSection.asr
     private let activeSourceLabel = NSTextField(labelWithString: "")
     private let sources = NSSegmentedControl(
         labels: Configuration.Source.allCases.map {
@@ -52,7 +86,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         }, trackingMode: .selectOne, target: nil, action: nil
     )
     private let modelPicker = NSPopUpButton()
-    private let mode = NSPopUpButton()
     private let itn = NSButton(checkboxWithTitle: "启用数字格式化和标点（ITN）", target: nil, action: nil)
     private let key = NSSecureTextField()
     private let base = NSTextField()
@@ -76,6 +109,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private let correctionProvider = NSPopUpButton()
     private let configureCorrection = NSButton(title: "管理服务商…", target: nil, action: nil)
     private let correctionStatus = NSTextField(wrappingLabelWithString: "")
+    private let rewriteSettings: RewriteSettingsView
     private let correctionSettings: CorrectionSettingsView
     private let useDictionary = NSButton(checkboxWithTitle: "使用词典", target: nil, action: nil)
     private let manageDictionary = NSButton(title: "管理词典…", target: nil, action: nil)
@@ -86,7 +120,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private let memoryStatus = NSTextField(wrappingLabelWithString: "")
     private let memorySettings: MemorySettingsView
     private let aboutSettings: AboutSettingsView
-    private let glow = NSButton(checkboxWithTitle: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
     private let save = NSButton(title: "保存", target: nil, action: nil)
     private let cloud = NSStackView()
     private let local = NSStackView()
@@ -96,8 +129,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private var modelDirectory: URL { model.directory(in: preferences) }
     private let recognizeLocal: Recognize
     private let onSave: (Source, CloudProfile, @escaping Recognize, Bool) throws -> Void
-    private let onEditShortcut: () -> Void
-    private let onModeChange: (Configuration.Mode) -> Void
     private let onITNChange: (Bool) -> Void
     private let onLocalModelChange: (LocalModel, URL) throws -> Void
     private let onModelInstalled: () -> Void
@@ -124,6 +155,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
 
     init(model: LocalModel, preferences: UserDefaults, mode initialMode: Configuration.Mode, useITN: Bool,
          recognizeLocal: @escaping ([Float]) async throws -> String,
+         onSelectSource: @escaping (Configuration.Source) throws -> Void,
          onSave: @escaping (Configuration.Source, CloudProfile, @escaping ([Float]) async throws -> String, Bool) throws -> Void,
          onEditShortcut: @escaping () -> Void,
          onModeChange: @escaping (Configuration.Mode) -> Void,
@@ -131,6 +163,9 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
          onLocalModelChange: @escaping (LocalModel, URL) throws -> Void,
          onModelInstalled: @escaping () -> Void,
          onEnhancementChange: @escaping (EnhancementSettings) -> Void,
+         onRewriteChange: @escaping (RewriteSettings) -> Void,
+         onEditRewriteShortcut: @escaping () -> Void,
+         onSaveRewriteTemplates: @escaping ([RewriteTemplate]) throws -> [RewriteTemplate],
          onSaveCorrectionProviders: @escaping ([CorrectionProvider]) throws -> Void,
          onSaveDictionary: @escaping ([DictionaryEntry]) throws -> [DictionaryEntry],
          onSaveMemory: @escaping (String) throws -> String,
@@ -139,12 +174,40 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         self.preferences = preferences
         self.recognizeLocal = recognizeLocal
         self.onSave = onSave
-        self.onEditShortcut = onEditShortcut
-        self.onModeChange = onModeChange
         self.onITNChange = onITNChange
         self.onLocalModelChange = onLocalModelChange
         self.onModelInstalled = onModelInstalled
         self.onEnhancementChange = onEnhancementChange
+        var openASRServices: (() -> Void)?
+        var openLLMServices: (() -> Void)?
+        var openEnhancementPage: (() -> Void)?
+        var openRewritePage: (() -> Void)?
+        var openDictionaryPage: (() -> Void)?
+        var openMemoryPage: (() -> Void)?
+        var refreshEnhancementAfterMode: (() -> Void)?
+        generalSettings = GeneralSettingsView(
+            preferences: preferences,
+            initialMode: initialMode,
+            onSelectSource: onSelectSource,
+            onOpenServices: { openASRServices?() },
+            onEditShortcut: onEditShortcut,
+            onModeChange: { next in
+                onModeChange(next)
+                refreshEnhancementAfterMode?()
+            },
+            onEnhancementChange: onEnhancementChange,
+            onRewriteChange: onRewriteChange,
+            onOpenEnhancement: { openEnhancementPage?() },
+            onOpenRewrite: { openRewritePage?() },
+            onOpenDictionary: { openDictionaryPage?() },
+            onOpenMemory: { openMemoryPage?() }
+        )
+        rewriteSettings = RewriteSettingsView(
+            onSettingsChange: onRewriteChange,
+            onEditShortcut: onEditRewriteShortcut,
+            onManageProviders: { openLLMServices?() },
+            onSaveTemplates: onSaveRewriteTemplates
+        )
         correctionSettings = CorrectionSettingsView(onSave: onSaveCorrectionProviders)
         dictionarySettings = DictionarySettingsView(onSave: onSaveDictionary)
         memorySettings = MemorySettingsView(onSave: onSaveMemory)
@@ -158,7 +221,20 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
+        openASRServices = { [weak self] in
+            guard let self else { return }
+            self.open(self.activeSource, destination: .asr(self.activeSource))
+        }
+        openLLMServices = { [weak self] in self?.openCorrectionSettings() }
+        openEnhancementPage = { [weak self] in self?.selectPage(.enhancement) }
+        openRewritePage = { [weak self] in self?.selectPage(.rewrite) }
+        openDictionaryPage = { [weak self] in self?.selectPage(.dictionary) }
+        openMemoryPage = { [weak self] in self?.selectPage(.memory) }
+        refreshEnhancementAfterMode = { [weak self] in self?.refreshEnhancementStatus() }
 
+        serviceTabs.target = self
+        serviceTabs.action = #selector(switchServiceSection)
+        serviceTabs.setAccessibilityLabel("模型服务分类")
         sources.target = self
         sources.action = #selector(switchSource)
         sources.setAccessibilityLabel("识别来源配置")
@@ -169,11 +245,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         modelPicker.setAccessibilityLabel("离线识别模型")
         let modelRow = NSStackView(views: [NSTextField(labelWithString: "离线模型"), modelPicker])
         modelRow.spacing = 8
-        mode.addItems(withTitles: ["按一下开始／结束", "按住说话"])
-        mode.selectItem(at: initialMode == .toggle ? 0 : 1)
-        mode.target = self
-        mode.action = #selector(changeHotKeyMode)
-        mode.setAccessibilityLabel("快捷键触发")
         itn.state = useITN ? .on : .off
         itn.target = self
         itn.action = #selector(changeITN)
@@ -203,8 +274,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         useMemory.setAccessibilityHelp("大模型纠错时发送已保存的 Memory。")
         manageMemory.target = self
         manageMemory.action = #selector(openMemorySettings)
-        editShortcut.target = self
-        editShortcut.action = #selector(editHotKey)
         for label in [enhancementStatus, enhancementGesture, correctionStatus, dictionaryStatus, memoryStatus, activeSourceLabel] {
             label.textColor = .secondaryLabelColor
         }
@@ -236,7 +305,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         let actions = NSStackView(views: [test, save])
         actions.spacing = 8
 
-        for section in [local, cloud] {
+        for section in [local, cloud, asrSection, llmSection] {
             section.orientation = .vertical
             section.alignment = .leading
             section.spacing = 12
@@ -245,16 +314,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         for view in [modelRow, directoryActions, modelPath, modelStatus, progress, download, itn, localTest, localTestMessage] {
             local.addArrangedSubview(view)
         }
+        for view in [activeSourceLabel, sources, local, cloud] { asrSection.addArrangedSubview(view) }
+        let llmSummary = NSTextField(wrappingLabelWithString: "用于「双击增强」的大模型纠错和「双击改写」。")
+        llmSummary.textColor = .secondaryLabelColor
+        for view in [llmSummary, correctionSettings] { llmSection.addArrangedSubview(view) }
 
-        let modeRow = NSStackView(views: [NSTextField(labelWithString: "快捷键触发"), mode])
-        modeRow.spacing = 10
-        glow.state = preferences.object(forKey: ScreenGlow.enabledKey) as? Bool == false ? .off : .on
-        glow.target = self
-        glow.action = #selector(changeGlow)
-        glow.setAccessibilityLabel("轻微边缘光效")
-        glow.setAccessibilityHelp("只在录音开始或结束时显示一次低透明边缘光晕，不会全屏闪烁。系统开启“减少动态效果”时会自动跳过。")
-        let shortcutRow = NSStackView(views: [shortcutLabel, editShortcut])
-        shortcutRow.spacing = 10
         let serviceRow = NSStackView(views: [NSTextField(labelWithString: "重识别服务"), rerecognitionService,
                                             configureServices])
         serviceRow.spacing = 8
@@ -270,19 +334,24 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         separator.boxType = .separator
         separator.heightAnchor.constraint(equalToConstant: 1).isActive = true
         pages = [
-            makePage(.general, with: [shortcutRow, modeRow, glow]),
-            makePage(.recognition, with: [activeSourceLabel, sources, local, cloud], fill: [sources, local, cloud]),
+            makePage(.general, with: [generalSettings], fill: [generalSettings]),
+            makePage(.services, with: [serviceTabs, asrSection, llmSection], fill: [serviceTabs, asrSection, llmSection]),
             makePage(.enhancement, with: [enableRerecognition, serviceRow, enhancementStatus, retention, separator,
                                          enableCorrection, correctionRow, correctionStatus, dictionaryRow,
                                          dictionaryStatus, memoryRow, memoryStatus, enhancementGesture],
                      fill: [enhancementStatus, retention, separator, correctionStatus, dictionaryStatus, memoryStatus,
                             enhancementGesture]),
-            makePage(.correction, with: [correctionSettings], fill: [correctionSettings]),
+            makePage(.rewrite, with: [rewriteSettings], fill: [rewriteSettings]),
             makePage(.dictionary, with: [dictionarySettings], fill: [dictionarySettings]),
             makePage(.memory, with: [memorySettings], fill: [memorySettings]),
             makePage(.about, with: [aboutSettings], fill: [aboutSettings]),
         ]
         NSLayoutConstraint.activate([
+            sources.widthAnchor.constraint(equalTo: asrSection.widthAnchor),
+            local.widthAnchor.constraint(equalTo: asrSection.widthAnchor),
+            cloud.widthAnchor.constraint(equalTo: asrSection.widthAnchor),
+            llmSummary.widthAnchor.constraint(equalTo: llmSection.widthAnchor),
+            correctionSettings.widthAnchor.constraint(equalTo: llmSection.widthAnchor),
             correctionRow.widthAnchor.constraint(lessThanOrEqualTo: pages[Page.enhancement.rawValue].widthAnchor),
             form.widthAnchor.constraint(equalTo: cloud.widthAnchor),
             message.widthAnchor.constraint(equalTo: cloud.widthAnchor),
@@ -291,6 +360,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             modelPath.widthAnchor.constraint(equalTo: local.widthAnchor),
             progress.widthAnchor.constraint(equalTo: local.widthAnchor),
         ])
+        selectServiceSection(.asr, force: true)
         installPages(in: window)
         refreshRerecognitionServices()
         refreshCorrectionProviders()
@@ -366,7 +436,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         ] + pages.map { $0.widthAnchor.constraint(equalTo: body.widthAnchor) })
         window.initialFirstResponder = sidebar
         sidebar.reloadData()
-        selectPage(.enhancement, force: true)
+        selectPage(Self.defaultPage, force: true)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { Page.allCases.count }
@@ -414,15 +484,45 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         if page != self.page {
             window?.makeFirstResponder(sidebar)
             cancelTest()
+            rewriteSettings.cancelTest()
             correctionSettings.cancelTest()
         }
         self.page = page
         for (index, view) in pages.enumerated() { view.isHidden = index != page.rawValue }
-        save.keyEquivalent = page == .recognition && source != .local ? "\r" : ""
+        updateSaveKeyEquivalent()
         scroll.layoutSubtreeIfNeeded()
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
         window?.recalculateKeyViewLoop()
+    }
+
+    @objc private func switchServiceSection() {
+        guard let next = ServiceSection(rawValue: serviceTabs.selectedSegment) else { return }
+        selectServiceSection(next)
+    }
+
+    private func selectServiceSection(_ next: ServiceSection, force: Bool = false) {
+        serviceTabs.selectedSegment = next.rawValue
+        guard force || serviceSection != next else { return }
+        if !force {
+            window?.makeFirstResponder(page == .services ? serviceTabs : sidebar)
+            cancelTest()
+            correctionSettings.cancelTest()
+        }
+        serviceSection = next
+        asrSection.isHidden = next != .asr
+        llmSection.isHidden = next != .llm
+        updateSaveKeyEquivalent()
+        if !force, page == .services {
+            scroll.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            window?.recalculateKeyViewLoop()
+        }
+    }
+
+    private func updateSaveKeyEquivalent() {
+        save.keyEquivalent = page == .services && serviceSection == .asr && source != .local ? "\r" : ""
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -435,6 +535,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
                   event.charactersIgnoringModifiers?.lowercased() == "v",
                   let editor = target.firstResponder as? NSText,
                   editor === self.key.currentEditor() || editor === self.base.currentEditor()
+                      || self.rewriteSettings.handlesPaste(in: editor)
                       || self.correctionSettings.handlesPaste(in: editor)
                       || self.dictionarySettings.handlesPaste(in: editor)
                       || self.memorySettings.handlesPaste(in: editor) else { return event }
@@ -444,14 +545,13 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     }
 
     func update(source: Configuration.Source, shortcut: String, enhancement: EnhancementSettings,
+                rewrite: RewriteSettings, rewriteTemplates: [RewriteTemplate], rewriteTemplatesError: String?,
+                rewriteShortcutError: String?,
                 cloudSources: [Configuration.Source], correctionProviders: [CorrectionProvider],
                 correctionProfilesError: String?, dictionaryEntries: [DictionaryEntry],
                 dictionaryError: String?, memory: String, memoryError: String?, editable: Bool) {
         activeSource = source
         activeSourceLabel.stringValue = "当前识别来源  \(source.title)"
-        shortcutLabel.stringValue = HotKey.displayName(shortcut)
-        shortcutLabel.setAccessibilityLabel("当前快捷键，\(HotKey.displayName(shortcut, spoken: true))")
-        editShortcut.isEnabled = editable
         let refreshASR = self.enhancement.cloudASRSource != enhancement.cloudASRSource || self.cloudSources != cloudSources
         let refreshCorrection = self.enhancement.correctionProviderID != enhancement.correctionProviderID
             || self.correctionProviders != correctionProviders
@@ -461,6 +561,28 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         self.correctionProfilesError = correctionProfilesError
         if refreshASR { refreshRerecognitionServices() }
         if refreshCorrection { refreshCorrectionProviders() }
+        generalSettings.update(
+            source: source,
+            shortcut: shortcut,
+            enhancement: enhancement,
+            rewrite: rewrite,
+            rewriteTemplates: rewriteTemplates,
+            rewriteShortcutError: rewriteShortcutError,
+            cloudSources: cloudSources,
+            correctionProviders: correctionProviders,
+            correctionProfilesError: correctionProfilesError,
+            editable: editable
+        )
+        rewriteSettings.update(
+            settings: rewrite,
+            templates: rewriteTemplates,
+            templatesError: rewriteTemplatesError,
+            shortcutError: rewriteShortcutError,
+            providers: correctionProviders,
+            correctionProviderID: enhancement.correctionProviderID,
+            providersError: correctionProfilesError,
+            editable: editable
+        )
         correctionSettings.update(providers: correctionProviders, loadError: correctionProfilesError, editable: editable)
         dictionarySettings.update(entries: dictionaryEntries, loadError: dictionaryError, editable: editable)
         memorySettings.update(content: memory, loadError: memoryError, editable: editable)
@@ -482,17 +604,36 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         refreshEnhancementStatus()
     }
 
-    func open(_ source: Configuration.Source, showRecognition: Bool, selectAfterSave: Bool = false) {
+    func open(_ currentSource: Configuration.Source, destination: Destination = .current) {
         let visible = window?.isVisible == true
         if !visible {
+            rewriteSettings.resetDrafts()
             correctionSettings.resetDrafts()
         }
-        if showRecognition || !visible {
-            selectOnSave = selectAfterSave ? source : nil
-            loadSource(source, keepDraft: visible)
-        }
-        if showRecognition {
-            selectPage(.recognition)
+        switch destination {
+        case .asr(let target, let selectAfterSave):
+            selectOnSave = selectAfterSave ? target : nil
+            loadSource(target, keepDraft: visible)
+            selectServiceSection(.asr)
+            selectPage(.services)
+        case .llm:
+            if !visible {
+                selectOnSave = nil
+                loadSource(currentSource, keepDraft: false)
+            }
+            selectServiceSection(.llm)
+            selectPage(.services)
+        case .rewrite:
+            if !visible {
+                selectOnSave = nil
+                loadSource(currentSource, keepDraft: false)
+            }
+            selectPage(.rewrite)
+        case .current:
+            if !visible {
+                selectOnSave = nil
+                loadSource(currentSource, keepDraft: false)
+            }
         }
         showWindow(nil)
         if #available(macOS 14, *) { NSApp.activate() }
@@ -506,14 +647,14 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     }
 
     private func loadSource(_ next: Source, keepDraft: Bool) {
-        window?.makeFirstResponder(page == .recognition ? sources : sidebar)
+        window?.makeFirstResponder(page == .services && serviceSection == .asr ? sources : sidebar)
         if keepDraft, source != .local {
             cloudDrafts[source] = CloudProfile(key: key.stringValue, baseURL: base.stringValue)
         }
         cancelTest()
         source = next
         sources.selectedSegment = Source.allCases.firstIndex(of: source) ?? 0
-        save.keyEquivalent = page == .recognition && source != .local ? "\r" : ""
+        updateSaveKeyEquivalent()
         local.isHidden = source != .local
         cloud.isHidden = source == .local
         guard source != .local else {
@@ -538,17 +679,6 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         }
     }
 
-    @objc private func changeHotKeyMode() {
-        onModeChange(mode.indexOfSelectedItem == 0 ? .toggle : .hold)
-        refreshEnhancementStatus()
-    }
-
-    @objc private func editHotKey() { onEditShortcut() }
-
-    @objc private func changeGlow() {
-        preferences.set(glow.state == .on, forKey: ScreenGlow.enabledKey)
-    }
-
     @objc private func changeITN() {
         localTestMessage.isHidden = true
         onITNChange(itn.state == .on)
@@ -570,10 +700,14 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     }
 
     @objc private func configureEnhancementService() {
-        open(enhancement.cloudASRSource ?? .plan, showRecognition: true)
+        let target = enhancement.cloudASRSource ?? .plan
+        open(target, destination: .asr(target))
     }
 
-    @objc private func openCorrectionSettings() { selectPage(.correction) }
+    @objc private func openCorrectionSettings() {
+        selectServiceSection(.llm)
+        selectPage(.services)
+    }
 
     @objc private func openDictionarySettings() { selectPage(.dictionary) }
 
@@ -610,7 +744,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         } else if let service = enhancement.cloudASRSource, cloudSources.contains(service) {
             enhancementStatus.stringValue = "重识别时，录音将发送至\(service.title)。"
         } else {
-            enhancementStatus.stringValue = "待配置。请保存云端语音识别服务，再选择音频接收方。"
+            enhancementStatus.stringValue = "待配置。请在「模型服务」中保存云端语音识别服务，再选择音频接收方。"
         }
         if let correctionProfilesError {
             correctionStatus.stringValue = correctionProfilesError
@@ -621,13 +755,13 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             if enhancement.usesMemory && memorySettings.hasSavedContent { data.append("Memory") }
             correctionStatus.stringValue = "\(data.joined(separator: "、"))将发送至\(provider.name)（\(host)）。"
         } else {
-            correctionStatus.stringValue = "待配置。请选择已保存的纠错服务商。"
+            correctionStatus.stringValue = "待配置。请在「模型服务」中配置大模型服务商并在此选择。"
         }
         dictionaryStatus.isHidden = !enhancement.usesDictionary || dictionarySettings.hasSavedEntries
         dictionaryStatus.stringValue = dictionarySettings.loadError == nil ? "待配置。请添加词条。" : "词典读取失败。"
         memoryStatus.isHidden = !enhancement.usesMemory || memorySettings.hasSavedContent
         memoryStatus.stringValue = memorySettings.loadError == nil ? "待配置。请填写 Memory。" : "Memory 读取失败。"
-        if mode.indexOfSelectedItem == 0 {
+        if generalSettings.selectedMode == .toggle {
             enhancementGesture.stringValue = "听写完成后，双击快捷键或从菜单选「增强上次听写」。"
         } else {
             enhancementGesture.stringValue = "听写完成后，从菜单选「增强上次听写」。"
@@ -864,12 +998,33 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
         pasteMonitor = nil
         cancelTest()
+        generalSettings.clearErrors()
+        rewriteSettings.resetDrafts()
         correctionSettings.clearFields()
         dictionarySettings.cancelEditing()
         memorySettings.resetDrafts()
         cloudDrafts.removeAll()
         key.stringValue = ""
         base.stringValue = ""
+    }
+
+    nonisolated static func selfCheck() throws {
+        guard defaultPage == .general else {
+            throw AudioInputError("Settings window must open to General by default.")
+        }
+        let expectedPages = ["通用", "模型服务", "双击增强", "双击改写", "词典", "Memory", "关于"]
+        guard Page.allCases.map(\.title) == expectedPages else {
+            throw AudioInputError("Settings sidebar pages must present unified Model Services without separate Recognition/Correction pages.")
+        }
+        guard ServiceSection.allCases.map(\.title) == ["ASR 语音识别", "LLM 大模型"] else {
+            throw AudioInputError("Model Services page must contain ASR and LLM sections.")
+        }
+        guard let asrRoute = Destination.asr(.plan).route, asrRoute.page == .services, asrRoute.section == .asr,
+              let llmRoute = Destination.llm.route, llmRoute.page == .services, llmRoute.section == .llm,
+              let rewriteRoute = Destination.rewrite.route, rewriteRoute.page == .rewrite, rewriteRoute.section == nil,
+              Destination.current.route == nil else {
+            throw AudioInputError("Settings navigation destinations did not route to the expected pages and sections.")
+        }
     }
 }
 

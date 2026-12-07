@@ -35,13 +35,13 @@ enum SupplementRecognition {
         }
         do {
             guard let profile = try CloudProfile.load(source) else {
-                throw AudioInputError("\(source.title)尚未配置。请在「语音识别」中保存配置。")
+                throw AudioInputError("\(source.title)尚未配置。请在「模型服务」中保存配置。")
             }
             return try profile.recognizer(for: source)
         } catch let error as AudioInputError {
             throw error
         } catch {
-            throw AudioInputError("\(source.title)的配置无效。请在「语音识别」中重新保存。")
+            throw AudioInputError("\(source.title)的配置无效。请在「模型服务」中重新保存。")
         }
     }
 

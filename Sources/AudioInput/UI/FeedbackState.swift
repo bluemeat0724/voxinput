@@ -19,6 +19,7 @@ enum FeedbackKind: Equatable {
     case recognizing(sourceTitle: String, uploading: Bool)
     case refining(serviceTitle: String)
     case correcting(modelTitle: String)
+    case rewriting(templateName: String)
     case writing(FeedbackWriting)
     case pasted
     case copiedToClipboard
@@ -29,11 +30,13 @@ enum FeedbackKind: Equatable {
     case supplementReplaced
     case supplementSubmitted
     case supplementSkipped(ReplacementFailure)
+    case rewriteUnchanged
+    case rewriteSkipped(ReplacementFailure)
     case notice(title: String, detail: String?, blocking: Bool)
 
     var isInProgress: Bool {
         switch self {
-        case .recording, .preparingModel, .recognizing, .refining, .correcting, .writing: true
+        case .recording, .preparingModel, .recognizing, .refining, .correcting, .rewriting, .writing: true
         default: false
         }
     }
@@ -103,6 +106,8 @@ enum FeedbackState {
         case .refining(let serviceTitle):
             serviceTitle.isEmpty ? "正在云端重识别" : "正在云端重识别 · \(serviceTitle)"
         case .correcting(let modelTitle): "正在纠错 · \(modelTitle)"
+        case .rewriting(let templateName):
+            templateName.isEmpty ? "正在改写" : "正在改写 · \(templateName)"
         case .writing(let writing): writing.title
         case .pasted: "已输入"
         case .copiedToClipboard: "已复制到剪贴板"
@@ -113,6 +118,8 @@ enum FeedbackState {
         case .supplementReplaced: "已替换"
         case .supplementSubmitted: "已提交替换"
         case .supplementSkipped: "未替换"
+        case .rewriteUnchanged: "内容无需修改"
+        case .rewriteSkipped: "未替换"
         case .notice(let title, _, _): title
         }
     }
@@ -121,7 +128,7 @@ enum FeedbackState {
         switch kind {
         case .recognizing(_, true), .refining:
             "正在上传"
-        case .supplementSkipped(let reason):
+        case .supplementSkipped(let reason), .rewriteSkipped(let reason):
             reason.message
         default:
             nil
@@ -130,9 +137,9 @@ enum FeedbackState {
 
     static func dismissPolicy(for kind: FeedbackKind) -> FeedbackDismiss {
         switch kind {
-        case .hidden, .recording, .preparingModel, .recognizing, .refining, .correcting, .writing:
+        case .hidden, .recording, .preparingModel, .recognizing, .refining, .correcting, .rewriting, .writing:
             .none
-        case .notice(_, _, true), .supplementSkipped:
+        case .notice(_, _, true), .supplementSkipped, .rewriteSkipped:
             .auto(softNoticeDuration)
         case .notice, .cancelled:
             .auto(cancelledDuration)
@@ -175,12 +182,13 @@ enum FeedbackState {
         case .recognizing(_, let uploading): uploading ? "arrow.up.icloud" : "text.alignleft"
         case .refining: "arrow.triangle.2.circlepath"
         case .correcting: "text.magnifyingglass"
+        case .rewriting: "wand.and.stars"
         case .writing(.submittingPaste): "text.cursor"
         case .writing(.confirmingReplace): "pencil"
-        case .pasted, .supplementReplaced, .supplementUnchanged: "checkmark.circle"
+        case .pasted, .supplementReplaced, .supplementUnchanged, .rewriteUnchanged: "checkmark.circle"
         case .copiedToClipboard: "doc.on.clipboard"
         case .pasteSubmitted, .insertionUnverified, .supplementSubmitted: "text.cursor"
-        case .supplementSkipped: "minus.circle"
+        case .supplementSkipped, .rewriteSkipped: "minus.circle"
         case .cancelled: "xmark.circle"
         case .notice(_, _, let blocking): blocking ? "exclamationmark.circle" : "info.circle"
         }

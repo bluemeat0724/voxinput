@@ -29,6 +29,10 @@ final class App: NSObject, NSApplicationDelegate {
     private var mode = Configuration.Mode.toggle
     private var recordingMode = Configuration.Mode.toggle
     private var enhancement = EnhancementSettings()
+    private var rewrite = RewriteSettings()
+    private var rewriteTemplates: [RewriteTemplate] = RewriteTemplate.defaults
+    private var rewriteTemplatesError: String?
+    private var rewriteShortcutError: String?
     private var configuredCloudSources: [Source] = []
     private var correctionProviders: [CorrectionProvider] = []
     private var correctionProfilesError: String?
@@ -115,22 +119,30 @@ final class App: NSObject, NSApplicationDelegate {
                 localKind = selection
             }
             enhancement = EnhancementSettings.load(from: preferences)
+            rewrite = RewriteSettings.load(from: preferences)
             reloadCloudProfiles()
             reloadCorrectionProviders()
             reloadDictionary()
             reloadMemory()
+            reloadRewriteTemplates()
             let controller = DictationController(recognize: localRecognition, insert: inserter.insert)
             recordingMode = mode
             let shortcut = try HotKey(changed: { [weak self, weak controller] pressed in
                 guard let self, let controller else { return }
                 self.handleShortcut(pressed: pressed, controller: controller)
             }, cancel: { [weak controller] in controller?.cancel() },
-               interruptRecording: { [weak controller] in controller?.cancel(recordingOnly: true) })
+               interruptRecording: { [weak controller] in controller?.cancel(recordingOnly: true) },
+               rewriteTriggered: { [weak self] in self?.requestRewrite() })
             shortcut.holdCommand = mode == .hold
             shortcut.commandAllowed = { [weak self, weak controller] in
                 guard let self, let controller else { return false }
                 return self.statusMenu?.editingShortcut != true && self.settings?.isEditing != true
                     && (controller.state == .idle || controller.state == .recording)
+            }
+            shortcut.rewriteAllowed = { [weak self, weak controller] in
+                guard let self, let controller else { return false }
+                return self.rewrite.enabled && self.statusMenu?.editingShortcut != true
+                    && self.settings?.isEditing != true && controller.state == .idle
             }
             self.controller = controller
             self.shortcut = shortcut
@@ -138,6 +150,8 @@ final class App: NSObject, NSApplicationDelegate {
                 try self?.selectSource(source)
             }, editRecognition: { [weak self] in
                 self?.openSettings()
+            }, openRewrite: { [weak self] in
+                self?.openSettings(showRewrite: true)
             }, changeShortcut: { [weak self, weak controller, weak shortcut] value in
                 guard let self, let shortcut, controller?.state == .idle else {
                     throw AudioInputError("请等当前听写结束后再保存。")
@@ -146,6 +160,29 @@ final class App: NSObject, NSApplicationDelegate {
                 self.cancelSecondPress()
                 self.preferences.set(shortcut.name, forKey: "hotKey")
                 self.log.info("Shortcut: \(shortcut.name, privacy: .public).")
+                if self.rewrite.enabled && self.rewriteShortcutError != nil {
+                    self.applyRewriteShortcut(requestPermission: false)
+                }
+                self.refreshMenu()
+            }, changeRewriteShortcut: { [weak self, weak controller, weak shortcut] value in
+                guard let self, let shortcut, controller?.state == .idle else {
+                    throw AudioInputError("请等当前操作结束后再保存。")
+                }
+                if self.rewrite.enabled {
+                    try shortcut.setRewriteShortcut(value, requestPermission: true)
+                } else if HotKey.canonicalName(value) == shortcut.name {
+                    throw AudioInputError("该快捷键已被听写占用。请换一组快捷键。")
+                }
+                let canonical = HotKey.canonicalName(value) ?? value
+                self.rewrite.shortcut = canonical
+                self.rewrite.save(in: self.preferences)
+                self.rewriteShortcutError = nil
+                self.log.info("Rewrite shortcut: \(canonical, privacy: .public).")
+                self.refreshMenu()
+            }, selectRewriteTemplate: { [weak self] id in
+                guard let self, self.controller?.state == .idle else { return }
+                self.rewrite.selectedTemplateID = id
+                self.rewrite.save(in: self.preferences)
                 self.refreshMenu()
             }, startRefine: { [weak self] in self?.requestRefine() })
             self.statusMenu = statusMenu
@@ -177,12 +214,13 @@ final class App: NSObject, NSApplicationDelegate {
             }
             do { try shortcut.setShortcut(preferences.string(forKey: "hotKey") ?? Configuration.defaultHotKey) }
             catch { reportError(error.localizedDescription) }
+            applyRewriteShortcut(requestPermission: false)
             if source != .local {
                 do {
                     if let profile = try CloudProfile.load(source) {
                         applySource(source, cloud: try profile.recognizer(for: source))
                     } else {
-                        reportError("请在设置的「语音识别」中配置\(source.title)。")
+                        reportError("请在设置的「模型服务」中配置\(source.title)。")
                     }
                 } catch { reportError(error.localizedDescription) }
             }
@@ -199,7 +237,7 @@ final class App: NSObject, NSApplicationDelegate {
                 self?.log.info("State: \(state.rawValue, privacy: .public)")
                 self?.presentControllerState(state)
                 self?.refreshMenu()
-                if let status = shortcut?.setCancelEnabled(state == .recording || state == .recognizing || state == .refining),
+                if let status = shortcut?.setCancelEnabled(state == .recording || state == .recognizing || state == .refining || state == .rewriting),
                    status != noErr {
                     self?.log.error("Could not register Esc (\(status)).")
                 }
@@ -333,18 +371,48 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openSettings(_ source: Source? = nil, selectAfterSave: Bool = false) {
+    private func reloadRewriteTemplates() {
+        do {
+            rewriteTemplates = try RewriteTemplate.load()
+            rewriteTemplatesError = nil
+        } catch {
+            rewriteTemplates = []
+            rewriteTemplatesError = error.localizedDescription
+        }
+    }
+
+    private func applyRewriteShortcut(requestPermission: Bool) {
+        guard let shortcut else { return }
+        guard rewrite.enabled else {
+            try? shortcut.setRewriteShortcut(nil)
+            rewriteShortcutError = nil
+            return
+        }
+        do {
+            try shortcut.setRewriteShortcut(rewrite.shortcut, requestPermission: requestPermission)
+            rewriteShortcutError = nil
+        } catch {
+            try? shortcut.setRewriteShortcut(nil)
+            rewriteShortcutError = error.localizedDescription
+            log.notice("Rewrite shortcut unavailable: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func openSettings(_ source: Source? = nil, showRewrite: Bool = false, selectAfterSave: Bool = false) {
         cancelSecondPress()
         reloadCloudProfiles()
         reloadCorrectionProviders()
         reloadDictionary()
         reloadMemory()
+        reloadRewriteTemplates()
         if settings == nil {
             settings = RecognitionSettings(model: localKind, preferences: preferences, mode: mode,
                                            useITN: preferences.bool(forKey: Self.senseVoiceITNKey),
                                            recognizeLocal: { [weak self] samples in
                 guard let self else { throw CancellationError() }
                 return try await self.localRecognition(samples)
+            }, onSelectSource: { [weak self] source in
+                try self?.selectSource(source)
             }, onSave: {
                 [weak self] source, profile, recognizer, select in
                 guard let self else { return }
@@ -388,6 +456,32 @@ final class App: NSObject, NSApplicationDelegate {
                 enhancement.save(in: self.preferences)
                 if disabling { self.refineStore.discardAudio() }
                 self.refreshMenu()
+            }, onRewriteChange: { [weak self] next in
+                guard let self, self.controller?.state == .idle else { return }
+                let toggledOn = !self.rewrite.enabled && next.enabled
+                let shortcutChanged = self.rewrite.shortcut != next.shortcut
+                self.rewrite = next
+                next.save(in: self.preferences)
+                if toggledOn || shortcutChanged || !next.enabled {
+                    self.applyRewriteShortcut(requestPermission: toggledOn)
+                }
+                self.refreshMenu()
+            }, onEditRewriteShortcut: { [weak self] in
+                self?.statusMenu?.editRewriteShortcut()
+            }, onSaveRewriteTemplates: { [weak self] templates in
+                guard let self, self.controller?.state == .idle else {
+                    throw AudioInputError("请等当前操作结束后再保存。")
+                }
+                if let error = self.rewriteTemplatesError { throw AudioInputError(error) }
+                let saved = try RewriteTemplate.save(templates)
+                self.rewriteTemplates = saved
+                if !saved.contains(where: { $0.id == self.rewrite.selectedTemplateID }),
+                   let first = saved.first {
+                    self.rewrite.selectedTemplateID = first.id
+                    self.rewrite.save(in: self.preferences)
+                }
+                self.refreshMenu()
+                return saved
             }, onSaveCorrectionProviders: { [weak self] providers in
                 guard let self, self.controller?.state == .idle else {
                     throw AudioInputError("请等当前听写结束后再保存。")
@@ -398,6 +492,11 @@ final class App: NSObject, NSApplicationDelegate {
                    !self.correctionProviders.contains(where: { $0.id == selected }) {
                     self.enhancement.correctionProviderID = nil
                     self.enhancement.save(in: self.preferences)
+                }
+                if let selectedRewrite = self.rewrite.providerID,
+                   !self.correctionProviders.contains(where: { $0.id == selectedRewrite }) {
+                    self.rewrite.providerID = nil
+                    self.rewrite.save(in: self.preferences)
                 }
                 self.cancelSecondPress()
                 self.refreshMenu()
@@ -428,7 +527,14 @@ final class App: NSObject, NSApplicationDelegate {
             })
         }
         refreshMenu()
-        settings?.open(source ?? self.source, showRecognition: source != nil, selectAfterSave: selectAfterSave)
+        let destination: RecognitionSettings.Destination = if let source {
+            .asr(source, selectAfterSave: selectAfterSave)
+        } else if showRewrite {
+            .rewrite
+        } else {
+            .current
+        }
+        settings?.open(self.source, destination: destination)
     }
 
     private static func insertLog(_ outcome: InsertionOutcome) -> String {
@@ -442,7 +548,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func presentControllerState(_ state: DictationController.State) {
         switch state {
-        case .idle, .recording, .refining:
+        case .idle, .recording, .refining, .rewriting:
             break
         case .recognizing:
             feedback.present(FeedbackState.recognizingKind(source: source, localModelTitle: localKind.title),
@@ -452,13 +558,18 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func reportError(_ message: String, refining: Bool = false) {
-        let refining = refining || controller?.state == .refining
-        if refining { log.error("Enhancement failed.") }
+    private func reportError(_ message: String, refining: Bool = false, rewriting: Bool = false) {
+        let rewriting = rewriting || controller?.state == .rewriting
+        let refining = !rewriting && (refining || controller?.state == .refining)
+        if rewriting { log.error("Rewrite failed.") }
+        else if refining { log.error("Enhancement failed.") }
         else { log.error("\(message, privacy: .private)") }
-        statusMenu?.setError(message, title: refining ? "增强失败" : "上次听写失败")
+        let menuTitle = rewriting ? "改写失败" : (refining ? "增强失败" : "上次听写失败")
+        statusMenu?.setError(message, title: menuTitle)
         let title: String
-        if refining {
+        if rewriting {
+            title = "改写失败"
+        } else if refining {
             title = "增强失败"
         } else if message.contains("麦克风") {
             title = "需要麦克风权限"
@@ -475,13 +586,24 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func refreshMenu() {
         guard let controller, let shortcut else { return }
-        statusMenu?.update(state: controller.state, source: source, localModel: localKind,
-                           hotKey: shortcut.name, canRefine: canRefine, feedback: feedback.current)
-        settings?.update(source: source, shortcut: shortcut.name, enhancement: enhancement,
-                         cloudSources: configuredCloudSources, correctionProviders: correctionProviders,
-                         correctionProfilesError: correctionProfilesError, dictionaryEntries: dictionaryEntries,
-                         dictionaryError: dictionaryError, memory: correctionMemory, memoryError: memoryError,
-                         editable: controller.state == .idle)
+        statusMenu?.update(
+            state: controller.state, source: source, localModel: localKind,
+            hotKey: shortcut.name, canRefine: canRefine,
+            rewriteEnabled: rewrite.enabled,
+            rewriteHotKey: rewrite.shortcut,
+            rewriteTemplates: rewriteTemplates,
+            activeRewriteTemplate: rewrite.resolvedTemplate(in: rewriteTemplates),
+            feedback: feedback.current
+        )
+        settings?.update(
+            source: source, shortcut: shortcut.name, enhancement: enhancement,
+            rewrite: rewrite, rewriteTemplates: rewriteTemplates,
+            rewriteTemplatesError: rewriteTemplatesError, rewriteShortcutError: rewriteShortcutError,
+            cloudSources: configuredCloudSources, correctionProviders: correctionProviders,
+            correctionProfilesError: correctionProfilesError, dictionaryEntries: dictionaryEntries,
+            dictionaryError: dictionaryError, memory: correctionMemory, memoryError: memoryError,
+            editable: controller.state == .idle
+        )
     }
 
     private var canRefine: Bool {
@@ -662,6 +784,118 @@ final class App: NSObject, NSApplicationDelegate {
         if task == nil {
             refineStore.release(lease)
             activeRefine = nil
+        }
+    }
+
+    private func requestRewrite() {
+        cancelSecondPress()
+        guard rewrite.enabled, let controller, controller.state == .idle else { return }
+        if statusMenu?.editingShortcut == true || settings?.isEditing == true { return }
+        if let templatesError = rewriteTemplatesError {
+            statusMenu?.setError(templatesError, title: "改写失败")
+            feedback.present(.notice(title: "改写模板配置无效", detail: nil, blocking: false))
+            refreshMenu()
+            return
+        }
+        guard let template = rewrite.resolvedTemplate(in: rewriteTemplates) else {
+            statusMenu?.setError("没有可用的改写模板。请在设置的「双击改写」中添加或恢复默认模板。", title: "改写失败")
+            feedback.present(.notice(title: "未配置改写模板", detail: nil, blocking: false))
+            refreshMenu()
+            return
+        }
+        if let profilesError = correctionProfilesError {
+            statusMenu?.setError(profilesError, title: "改写失败")
+            feedback.present(.notice(title: "未配置改写模型", detail: nil, blocking: false))
+            refreshMenu()
+            return
+        }
+        guard let provider = rewrite.resolvedProvider(in: correctionProviders, fallbackID: enhancement.correctionProviderID) else {
+            statusMenu?.setError("请先在设置的「模型服务」中配置大模型服务商，并在「双击改写」或「双击增强」中选择。", title: "改写失败")
+            feedback.present(.notice(title: "未配置改写模型", detail: nil, blocking: false))
+            refreshMenu()
+            return
+        }
+        statusMenu?.setError(nil)
+        statusMenu?.setNotice(nil)
+        statusMenu?.enhancementIssue = nil
+        feedbackSession = feedback.beginSession()
+        let session = feedbackSession
+
+        enum RewriteRunResult {
+            case captureFailed(FocusedTextFailure)
+            case rewritten(FocusedTextSnapshot, String)
+        }
+
+        _ = controller.rewrite(run: { [weak self] () async throws -> RewriteRunResult in
+            guard let self else { throw CancellationError() }
+            let captured = await self.inserter.captureFocusedText()
+            try Task.checkCancellation()
+            switch captured {
+            case .failure(let failure):
+                return .captureFailed(failure)
+            case .success(let snapshot):
+                self.feedback.present(.rewriting(templateName: template.name), generation: session)
+                let client = try CorrectionClient(provider: provider)
+                let output = try await client.rewrite(snapshot.credential.transcript, templatePrompt: template.prompt)
+                return .rewritten(snapshot, output)
+            }
+        }) { [weak self] result in
+            guard let self else { return }
+            guard !Task.isCancelled else {
+                if self.announceCancel {
+                    self.feedback.present(.cancelled, generation: session)
+                }
+                return
+            }
+            let snapshot: FocusedTextSnapshot
+            let rewritten: String
+            switch result {
+            case .captureFailed(let failure):
+                let blocking = failure == .accessibilityDenied
+                self.feedback.present(.notice(title: failure.title, detail: nil, blocking: blocking), generation: session)
+                self.log.info("Rewrite skipped: \(failure.title, privacy: .public)")
+                return
+            case .rewritten(let capturedSnapshot, let text):
+                snapshot = capturedSnapshot
+                rewritten = text
+            }
+            if rewritten == snapshot.credential.transcript {
+                self.statusMenu?.setNotice(FeedbackState.title(for: .rewriteUnchanged))
+                self.feedback.present(.rewriteUnchanged, generation: session)
+                self.log.info("Rewrite: unchanged.")
+                return
+            }
+            self.feedback.present(.writing(.confirmingReplace), generation: session)
+            let replacement = await self.inserter.replace(
+                snapshot.credential,
+                with: rewritten,
+                isCancelled: { Task.isCancelled },
+                onWriteIssued: {
+                    self.refineStore.clear()
+                }
+            )
+            let kind: FeedbackKind
+            var issue: String?
+            switch replacement.outcome {
+            case .replaced, .replacedCursorUncollapsed, .replacedByPaste, .replacedByPasteCursorUncollapsed:
+                kind = .supplementReplaced
+            case .submitted:
+                kind = .supplementSubmitted
+            case .failed(let reason):
+                if Task.isCancelled {
+                    if self.announceCancel {
+                        self.feedback.present(.cancelled, generation: session)
+                    }
+                    return
+                }
+                kind = .rewriteSkipped(reason)
+                issue = reason.message
+            }
+            self.statusMenu?.setLastTranscript(rewritten)
+            self.statusMenu?.enhancementIssue = issue
+            self.statusMenu?.setNotice(FeedbackState.title(for: kind))
+            self.feedback.present(kind, generation: session, glow: replacement.didReplace ? .completed : nil)
+            self.log.info("Rewrite: selection=\(snapshot.isSelection, privacy: .public) write=\(replacement.logCode, privacy: .public)")
         }
     }
 

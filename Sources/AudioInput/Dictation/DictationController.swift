@@ -2,7 +2,7 @@ import Foundation
 
 @MainActor
 final class DictationController {
-    enum State: String { case idle, recording, recognizing, refining, writing }
+    enum State: String { case idle, recording, recognizing, refining, rewriting, writing }
 
     private let recorder = AudioRecorder()
     var recognize: ([Float]) async throws -> String
@@ -89,7 +89,7 @@ final class DictationController {
             timeout?.cancel()
             timeout = nil
             _ = recorder.stop()
-        case .recognizing, .refining:
+        case .recognizing, .refining, .rewriting:
             work?.cancel()
             // Finish selection and clipboard cleanup before another take can start.
             if applyingRefineResult { return }
@@ -143,10 +143,25 @@ final class DictationController {
         run: @escaping @MainActor () async throws -> SupplementRecognition.Result,
         apply: @escaping @MainActor (SupplementRecognition.Result) async -> Void
     ) -> Task<Void, Never>? {
+        runTransform(state: .refining, run: run, apply: apply)
+    }
+
+    func rewrite<T>(
+        run: @escaping @MainActor () async throws -> T,
+        apply: @escaping @MainActor (T) async -> Void
+    ) -> Task<Void, Never>? {
+        runTransform(state: .rewriting, run: run, apply: apply)
+    }
+
+    private func runTransform<T>(
+        state activeState: State,
+        run: @escaping @MainActor () async throws -> T,
+        apply: @escaping @MainActor (T) async -> Void
+    ) -> Task<Void, Never>? {
         guard state == .idle else { return nil }
         workID &+= 1
         let currentWork = workID
-        state = .refining
+        state = activeState
         let task = Task {
             defer {
                 if workID == currentWork {

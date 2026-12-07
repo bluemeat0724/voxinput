@@ -23,27 +23,42 @@ final class StatusMenu: NSObject {
     private let quit = NSMenuItem(title: "退出 VoxInput", action: #selector(quitApp), keyEquivalent: "q")
     private let selectSource: (Configuration.Source) throws -> Void
     private let editRecognition: () -> Void
+    private let openRewrite: () -> Void
     private let changeShortcut: (String) throws -> Void
+    private let changeRewriteShortcut: (String) throws -> Void
+    private let selectRewriteTemplate: (UUID) -> Void
     private let startRefine: () -> Void
     private let refine = NSMenuItem(title: "增强上次听写", action: #selector(refineLast), keyEquivalent: "")
+    private let rewriteMenu = NSMenuItem(title: "改写模板", action: nil, keyEquivalent: "")
+    private let rewriteSubmenu = NSMenu()
     private let enhancementDetails = NSMenuItem(title: "查看增强详情…", action: #selector(showEnhancementIssue),
                                                 keyEquivalent: "")
     var enhancementIssue: String?
     private var hotKey = ""
+    private var rewriteHotKey = RewriteSettings.defaultHotKey
     private var errorMessage: String?
     private var errorTitle = "上次听写失败"
     private var notice: String?
     private var transcript = ""
     private var shortcutEditor: ShortcutEditor?
-    var editingShortcut: Bool { shortcutEditor?.window?.isKeyWindow == true }
+    private var rewriteShortcutEditor: ShortcutEditor?
+    var editingShortcut: Bool {
+        shortcutEditor?.window?.isKeyWindow == true || rewriteShortcutEditor?.window?.isKeyWindow == true
+    }
 
     init(selectSource: @escaping (Configuration.Source) throws -> Void,
          editRecognition: @escaping () -> Void,
+         openRewrite: @escaping () -> Void,
          changeShortcut: @escaping (String) throws -> Void,
+         changeRewriteShortcut: @escaping (String) throws -> Void,
+         selectRewriteTemplate: @escaping (UUID) -> Void,
          startRefine: @escaping () -> Void) {
         self.selectSource = selectSource
         self.editRecognition = editRecognition
+        self.openRewrite = openRewrite
         self.changeShortcut = changeShortcut
+        self.changeRewriteShortcut = changeRewriteShortcut
+        self.selectRewriteTemplate = selectRewriteTemplate
         self.startRefine = startRefine
         super.init()
         let menu = NSMenu()
@@ -59,6 +74,9 @@ final class StatusMenu: NSObject {
         refine.target = self
         refine.isEnabled = false
         menu.addItem(refine)
+        rewriteSubmenu.autoenablesItems = false
+        rewriteMenu.submenu = rewriteSubmenu
+        menu.addItem(rewriteMenu)
         menu.addItem(.separator())
         status.target = self
         for (source, row) in zip(Configuration.Source.allCases, sources) {
@@ -78,8 +96,12 @@ final class StatusMenu: NSObject {
     }
 
     func update(state: DictationController.State, source: Configuration.Source, localModel: LocalModel,
-                hotKey: String, canRefine: Bool, feedback: FeedbackSnapshot? = nil) {
+                hotKey: String, canRefine: Bool,
+                rewriteEnabled: Bool, rewriteHotKey: String, rewriteTemplates: [RewriteTemplate],
+                activeRewriteTemplate: RewriteTemplate?,
+                feedback: FeedbackSnapshot? = nil) {
         self.hotKey = hotKey
+        self.rewriteHotKey = rewriteHotKey
         let (label, symbol) = {
             if state == .idle, errorMessage != nil {
                 return ("\(errorTitle) · 查看原因", "exclamationmark.circle")
@@ -97,6 +119,7 @@ final class StatusMenu: NSObject {
             case .recording: ("正在录音", FeedbackState.symbolName(for: .recording))
             case .recognizing: ("正在识别", FeedbackState.symbolName(for: .recognizing(sourceTitle: "", uploading: false)))
             case .refining: ("正在增强", "arrow.triangle.2.circlepath")
+            case .rewriting: ("正在改写", "wand.and.stars")
             case .writing: ("正在输入", FeedbackState.symbolName(for: .writing(.submittingPaste)))
             }
         }()
@@ -116,7 +139,40 @@ final class StatusMenu: NSObject {
         shortcut.setAccessibilityLabel("修改快捷键，当前：\(HotKey.displayName(hotKey, spoken: true))")
         for row in sources + [settings, shortcut] { row.isEnabled = state == .idle }
         refine.isEnabled = state == .idle && canRefine
+        updateRewriteSubmenu(
+            enabled: rewriteEnabled,
+            templates: rewriteTemplates,
+            active: activeRewriteTemplate,
+            interactive: state == .idle
+        )
         lastTranscript.isHidden = transcript.isEmpty || state != .idle
+    }
+
+    private func updateRewriteSubmenu(
+        enabled: Bool, templates: [RewriteTemplate], active: RewriteTemplate?, interactive: Bool
+    ) {
+        if !enabled {
+            rewriteMenu.title = "改写模板（已停用）"
+        } else if let active {
+            rewriteMenu.title = "改写模板 · \(active.name)"
+        } else {
+            rewriteMenu.title = "改写模板"
+        }
+        rewriteMenu.isEnabled = interactive
+        rewriteSubmenu.removeAllItems()
+        for template in templates {
+            let entry = NSMenuItem(title: template.name, action: #selector(pickRewriteTemplate(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = template.id
+            entry.state = template.id == active?.id ? .on : .off
+            entry.isEnabled = interactive
+            rewriteSubmenu.addItem(entry)
+        }
+        if !templates.isEmpty { rewriteSubmenu.addItem(.separator()) }
+        let manage = NSMenuItem(title: "管理改写模板…", action: #selector(manageRewriteTemplates), keyEquivalent: "")
+        manage.target = self
+        manage.isEnabled = interactive
+        rewriteSubmenu.addItem(manage)
     }
 
     func updateElapsed(feedback: FeedbackSnapshot) {
@@ -145,7 +201,13 @@ final class StatusMenu: NSObject {
         lastTranscriptLabel.setAccessibilityValue(text)
     }
 
-    func previewActiveShortcut() { shortcutEditor?.showCurrentShortcut() }
+    func previewActiveShortcut() {
+        if shortcutEditor?.window?.isKeyWindow == true {
+            shortcutEditor?.showCurrentShortcut()
+        } else if rewriteShortcutEditor?.window?.isKeyWindow == true {
+            rewriteShortcutEditor?.showCurrentShortcut()
+        }
+    }
 
     @objc private func showDictationError() {
         if let errorMessage { showError(errorTitle, AudioInputError(errorMessage)) }
@@ -180,11 +242,29 @@ final class StatusMenu: NSObject {
 
     @objc private func refineLast() { startRefine() }
 
+    @objc private func pickRewriteTemplate(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        selectRewriteTemplate(id)
+    }
+
+    @objc private func manageRewriteTemplates() { openRewrite() }
+
     @objc private func openSettings() { editRecognition() }
 
     @objc func editShortcut() {
         if shortcutEditor == nil { shortcutEditor = ShortcutEditor(save: changeShortcut) }
         shortcutEditor?.open(current: hotKey)
+    }
+
+    @objc func editRewriteShortcut() {
+        if rewriteShortcutEditor == nil {
+            rewriteShortcutEditor = ShortcutEditor(
+                title: "修改改写快捷键",
+                defaultShortcut: RewriteSettings.defaultHotKey,
+                save: changeRewriteShortcut
+            )
+        }
+        rewriteShortcutEditor?.open(current: rewriteHotKey)
     }
 
     private func showError(_ title: String, _ error: any Error) {

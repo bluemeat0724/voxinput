@@ -11,7 +11,7 @@ final class CorrectionSettingsView: NSStackView {
     private let model = NSTextField(wrappingLabelWithString: "")
     private let thinking = NSTextField(labelWithString: "")
     private let policy = NSButton(title: "Token Plan 使用规范", target: nil, action: nil)
-    private let test = NSButton(title: "测试纠错", target: nil, action: nil)
+    private let test = NSButton(title: "测试模型", target: nil, action: nil)
     private let save = NSButton(title: "保存更改", target: nil, action: nil)
     private let message = NSTextField(wrappingLabelWithString: "")
     private let editor = NSStackView()
@@ -32,7 +32,7 @@ final class CorrectionSettingsView: NSStackView {
 
         provider.target = self
         provider.action = #selector(selectProvider)
-        provider.setAccessibilityLabel("纠错服务商")
+        provider.setAccessibilityLabel("大模型服务商")
         add.addItem(withTitle: "添加服务商…")
         for kind in CorrectionProvider.Kind.supported {
             let item = NSMenuItem(title: kind.title, action: #selector(addProvider(_:)), keyEquivalent: "")
@@ -40,7 +40,7 @@ final class CorrectionSettingsView: NSStackView {
             item.representedObject = kind
             add.menu?.addItem(item)
         }
-        remove.setAccessibilityLabel("移除当前纠错服务商")
+        remove.setAccessibilityLabel("移除当前大模型服务商")
         policy.bezelStyle = .inline
         for (button, action) in [(remove, #selector(removeProvider)), (policy, #selector(openPolicy)),
                                  (test, #selector(testCorrection)), (save, #selector(saveChanges))] {
@@ -60,8 +60,8 @@ final class CorrectionSettingsView: NSStackView {
         let actions = NSStackView(views: [test, save, policy])
         actions.spacing = 8
         actions.alignment = .firstBaseline
-        test.setAccessibilityHelp("发送一段内置示例，检查当前配置和模型。")
-        test.toolTip = "发送内置示例文本。"
+        test.setAccessibilityHelp("发送一段内置示例，检查当前配置和模型连通性。")
+        test.toolTip = "发送内置示例文本测试模型。"
 
         editor.orientation = .vertical
         editor.alignment = .leading

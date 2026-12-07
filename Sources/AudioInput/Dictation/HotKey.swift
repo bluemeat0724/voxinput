@@ -9,20 +9,30 @@ final class HotKey {
     private var isDown = false
     private var keyID: UInt32 = 0
     private var combination: (code: UInt32, modifiers: UInt32)?
+    private var rewriteKey: EventHotKeyRef?
+    private var rewriteKeyID: UInt32 = 0
+    private var rewriteCombination: (code: UInt32, modifiers: UInt32)?
     private var commandTap: CFMachPort?
     private var commandSource: CFRunLoopSource?
     private var commandSide: CommandGesture.Side?
+    private var rewriteCommandSide: CommandGesture.Side?
     private var commandGesture = CommandGesture()
+    private var rewriteDoubleTap = DoubleTapGesture()
+    private var rewriteTapPressedAt: TimeInterval?
     private var holdDelay: Task<Void, Never>?
     private var holdGeneration: UInt64 = 0
     private var commandRecording = false
     private let sleep: (Duration) async throws -> Void
+    private let now: () -> TimeInterval
     var holdCommand = false
     var commandAllowed: () -> Bool = { true }
+    var rewriteAllowed: () -> Bool = { true }
     private(set) var name = ""
+    private(set) var rewriteName = ""
     private let changed: (Bool) -> Void
     private let cancel: () -> Void
     private let interruptRecording: () -> Void
+    private let rewriteTriggered: () -> Void
     private static let signature: OSType = 0x41756449
     private static let modifiers: [(name: String, flag: NSEvent.ModifierFlags, carbon: Int, symbol: String, label: String)] = [
         ("ctrl", .control, controlKey, "⌃", "Control"), ("opt", .option, optionKey, "⌥", "Option"),
@@ -73,11 +83,14 @@ final class HotKey {
     }
 
     init(changed: @escaping (Bool) -> Void, cancel: @escaping () -> Void,
-         interruptRecording: @escaping () -> Void) throws {
+         interruptRecording: @escaping () -> Void,
+         rewriteTriggered: @escaping () -> Void = {}) throws {
         self.changed = changed
         self.cancel = cancel
         self.interruptRecording = interruptRecording
+        self.rewriteTriggered = rewriteTriggered
         self.sleep = { try await Task.sleep(for: $0) }
+        self.now = { ProcessInfo.processInfo.systemUptime }
         let types = [kEventHotKeyPressed, kEventHotKeyReleased].map {
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
         }
@@ -89,24 +102,27 @@ final class HotKey {
         guard status == noErr else { throw AudioInputError("无法初始化全局快捷键（\(status)）。") }
     }
 
-    private init(testingSide: CommandGesture.Side, holdCommand: Bool,
-                 changed: @escaping (Bool) -> Void,
-                 interruptRecording: @escaping () -> Void,
-                 sleep: @escaping (Duration) async throws -> Void) {
+    init(testingSide: CommandGesture.Side?, rewriteSide: CommandGesture.Side? = nil,
+         holdCommand: Bool = false,
+         changed: @escaping (Bool) -> Void = { _ in },
+         interruptRecording: @escaping () -> Void = {},
+         rewriteTriggered: @escaping () -> Void = {},
+         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.changed = changed
         self.cancel = {}
         self.interruptRecording = interruptRecording
+        self.rewriteTriggered = rewriteTriggered
         self.sleep = sleep
+        self.now = now
         self.commandSide = testingSide
+        self.rewriteCommandSide = rewriteSide
         self.holdCommand = holdCommand
-        self.name = testingSide.rawValue
+        self.name = testingSide?.rawValue ?? ""
+        self.rewriteName = rewriteSide?.rawValue ?? ""
     }
 
-    func setShortcut(_ shortcut: String, requestPermission: Bool = false) throws {
-        if let side = CommandGesture.Side(rawValue: shortcut) {
-            try setCommandShortcut(side, requestPermission: requestPermission)
-            return
-        }
+    private static func parseCombination(_ shortcut: String) throws -> (code: UInt32, modifiers: UInt32, normalized: String) {
         let parts = shortcut.lowercased().split(separator: "+", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
         let held = Self.modifiers.filter { parts.dropLast().contains($0.name) }
@@ -115,8 +131,28 @@ final class HotKey {
               held.count == parts.count - 1 else {
             throw AudioInputError("请按住至少一个修饰键，再按字母、数字或空格。")
         }
-        let codeValue = UInt32(code)
-        let modifiers = UInt32(held.reduce(0) { $0 | $1.carbon })
+        let normalized = (held.map(\.name) + [last]).joined(separator: "+")
+        return (UInt32(code), UInt32(held.reduce(0) { $0 | $1.carbon }), normalized)
+    }
+
+    static func canonicalName(_ shortcut: String) -> String? {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let side = CommandGesture.Side(rawValue: trimmed) { return side.rawValue }
+        return try? parseCombination(trimmed).normalized
+    }
+
+    func setShortcut(_ shortcut: String, requestPermission: Bool = false) throws {
+        if let side = CommandGesture.Side(rawValue: shortcut) {
+            guard side.rawValue != rewriteName else {
+                throw AudioInputError("该快捷键已被「双击改写」占用。请换一组快捷键。")
+            }
+            try setCommandShortcut(side, requestPermission: requestPermission)
+            return
+        }
+        let (codeValue, modifiers, normalized) = try Self.parseCombination(shortcut)
+        guard normalized != rewriteName else {
+            throw AudioInputError("该快捷键已被「双击改写」占用。请换一组快捷键。")
+        }
         if combination?.code == codeValue, combination?.modifiers == modifiers { return }
 
         let nextID = keyID == 1 ? UInt32(3) : 1
@@ -131,12 +167,72 @@ final class HotKey {
             throw AudioInputError("无法使用该快捷键（\(registered)）。请按另一组快捷键。")
         }
         if let key { UnregisterEventHotKey(key) }
-        removeCommandTap()
+        commandSide = nil
+        resetDictationCommandGesture()
+        updateCommandTapLifecycle()
         key = replacement
         keyID = nextID
         combination = (codeValue, modifiers)
         isDown = false
-        name = (held.map(\.name) + [last]).joined(separator: "+")
+        name = normalized
+    }
+
+    func setRewriteShortcut(_ shortcut: String?, requestPermission: Bool = false) throws {
+        guard let shortcut, !shortcut.isEmpty else {
+            clearRewriteShortcut()
+            return
+        }
+        if let side = CommandGesture.Side(rawValue: shortcut) {
+            guard side.rawValue != name else {
+                throw AudioInputError("该快捷键已被听写占用。请换一组快捷键。")
+            }
+            try ensureCommandTap(requestPermission: requestPermission)
+            if let rewriteKey { UnregisterEventHotKey(rewriteKey) }
+            rewriteKey = nil
+            rewriteCombination = nil
+            rewriteCommandSide = side
+            rewriteDoubleTap.reset()
+            rewriteTapPressedAt = nil
+            rewriteName = side.rawValue
+            return
+        }
+        let (codeValue, modifiers, normalized) = try Self.parseCombination(shortcut)
+        guard normalized != name else {
+            throw AudioInputError("该快捷键已被听写占用。请换一组快捷键。")
+        }
+        if rewriteCombination?.code == codeValue, rewriteCombination?.modifiers == modifiers { return }
+
+        let nextID = rewriteKeyID == 4 ? UInt32(5) : 4
+        var replacement: EventHotKeyRef?
+        let registered = RegisterEventHotKey(codeValue, modifiers,
+            EventHotKeyID(signature: Self.signature, id: nextID),
+            GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &replacement)
+        guard registered == noErr else {
+            if registered == eventHotKeyExistsErr {
+                throw AudioInputError("该快捷键已被占用。请按另一组快捷键。")
+            }
+            throw AudioInputError("无法使用该快捷键（\(registered)）。请按另一组快捷键。")
+        }
+        if let rewriteKey { UnregisterEventHotKey(rewriteKey) }
+        rewriteCommandSide = nil
+        rewriteDoubleTap.reset()
+        rewriteTapPressedAt = nil
+        updateCommandTapLifecycle()
+        rewriteKey = replacement
+        rewriteKeyID = nextID
+        rewriteCombination = (codeValue, modifiers)
+        rewriteName = normalized
+    }
+
+    private func clearRewriteShortcut() {
+        if let rewriteKey { UnregisterEventHotKey(rewriteKey) }
+        rewriteKey = nil
+        rewriteCombination = nil
+        rewriteCommandSide = nil
+        rewriteDoubleTap.reset()
+        rewriteTapPressedAt = nil
+        rewriteName = ""
+        updateCommandTapLifecycle()
     }
 
     func setCancelEnabled(_ enabled: Bool) -> OSStatus {
@@ -154,6 +250,8 @@ final class HotKey {
 
     func invalidate() {
         _ = setCancelEnabled(false)
+        clearRewriteShortcut()
+        commandSide = nil
         removeCommandTap()
         if let key { UnregisterEventHotKey(key) }
         if let handler { RemoveEventHandler(handler) }
@@ -174,40 +272,52 @@ final class HotKey {
             }
         } else if id.id == keyID, pressed != isDown {
             isDown = pressed
+            rewriteDoubleTap.reset()
             changed(pressed)
+        } else if id.id == rewriteKeyID, pressed {
+            if rewriteAllowed() {
+                if rewriteDoubleTap.registerTap(at: now()) {
+                    rewriteTriggered()
+                }
+            } else {
+                rewriteDoubleTap.reset()
+            }
         }
         return noErr
     }
 
-    private func setCommandShortcut(_ side: CommandGesture.Side, requestPermission: Bool) throws {
-        if commandTap == nil {
-            let events: [CGEventType] = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown,
-                                         .otherMouseDown, .scrollWheel]
-            let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                                              options: .listenOnly, eventsOfInterest: mask, callback: {
-                _, type, event, context in
-                if let context {
-                    let hotKey = Unmanaged<HotKey>.fromOpaque(context).takeUnretainedValue()
-                    MainActor.assumeIsolated {
-                        hotKey.handleCommandEvent(type, event: event)
-                    }
+    private func ensureCommandTap(requestPermission: Bool) throws {
+        guard commandTap == nil else { return }
+        let events: [CGEventType] = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown,
+                                     .otherMouseDown, .scrollWheel]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                          options: .listenOnly, eventsOfInterest: mask, callback: {
+            _, type, event, context in
+            if let context {
+                let hotKey = Unmanaged<HotKey>.fromOpaque(context).takeUnretainedValue()
+                MainActor.assumeIsolated {
+                    hotKey.handleCommandEvent(type, event: event)
                 }
-                return Unmanaged.passUnretained(event)
-            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-                if requestPermission && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
-                throw AudioInputError("请在「系统设置 → 隐私与安全性 → 输入监控」允许 VoxInput，然后重试。")
             }
-            guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
-                CFMachPortInvalidate(tap)
-                throw AudioInputError("无法启用 Command 快捷键。请重试。")
-            }
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            commandTap = tap
-            commandSource = source
+            return Unmanaged.passUnretained(event)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            if requestPermission && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+            throw AudioInputError("请在「系统设置 → 隐私与安全性 → 输入监控」允许 VoxInput，然后重试。")
         }
-        resetCommandGesture()
+        guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            throw AudioInputError("无法启用 Command 快捷键。请重试。")
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        commandTap = tap
+        commandSource = source
+    }
+
+    private func setCommandShortcut(_ side: CommandGesture.Side, requestPermission: Bool) throws {
+        try ensureCommandTap(requestPermission: requestPermission)
+        resetDictationCommandGesture()
         if let key { UnregisterEventHotKey(key) }
         key = nil
         combination = nil
@@ -223,6 +333,8 @@ final class HotKey {
             return
         }
         guard type == .flagsChanged else {
+            rewriteDoubleTap.reset()
+            rewriteTapPressedAt = nil
             if commandGesture.pending != nil || holdDelay != nil || commandRecording {
                 interruptCommandGesture()
             }
@@ -233,38 +345,63 @@ final class HotKey {
         handleCommandFlagsChanged(keyCode: keyCode, flags: flags)
     }
 
-    private func handleCommandFlagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
-        guard let side = commandSide, commandAllowed() else {
-            interruptCommandGesture()
-            return
-        }
+    func handleCommandFlagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
         let previous = commandGesture.pending
         let released = commandGesture.flagsChanged(keyCode: keyCode, flags: flags)
-        if released == side {
-            cancelHoldDelay()
-            if commandRecording {
-                commandRecording = false
-                changed(false)
-            } else if !holdCommand {
-                changed(true)
-                changed(false)
+
+        if let side = commandSide {
+            if !commandAllowed() {
+                if previous == side || commandGesture.pending == side || released == side || holdDelay != nil || commandRecording {
+                    interruptDictationCommandGesture()
+                }
+            } else if released == side {
+                cancelHoldDelay()
+                if commandRecording {
+                    commandRecording = false
+                    changed(false)
+                } else if !holdCommand {
+                    changed(true)
+                    changed(false)
+                }
+            } else if previous == side && commandGesture.pending != side {
+                interruptDictationCommandGesture()
+            } else if previous != side && commandGesture.pending == side && holdCommand {
+                // Let ordinary Command combinations pass before opening the microphone.
+                cancelHoldDelay()
+                let generation = holdGeneration
+                let sleep = self.sleep
+                holdDelay = Task { [weak self] in
+                    do { try await sleep(.milliseconds(200)) }
+                    catch { return }
+                    guard let self, !Task.isCancelled, self.holdGeneration == generation,
+                          self.holdCommand, self.commandSide == side, self.commandGesture.pending == side,
+                          self.commandAllowed() else { return }
+                    self.holdDelay = nil
+                    self.commandRecording = true
+                    self.changed(true)
+                }
             }
-        } else if previous == side && commandGesture.pending != side {
-            interruptCommandGesture()
-        } else if previous != side && commandGesture.pending == side && holdCommand {
-            // Let ordinary Command combinations pass before opening the microphone.
-            cancelHoldDelay()
-            let generation = holdGeneration
-            let sleep = self.sleep
-            holdDelay = Task { [weak self] in
-                do { try await sleep(.milliseconds(200)) }
-                catch { return }
-                guard let self, !Task.isCancelled, self.holdGeneration == generation,
-                      self.holdCommand, self.commandSide == side, self.commandGesture.pending == side,
-                      self.commandAllowed() else { return }
-                self.holdDelay = nil
-                self.commandRecording = true
-                self.changed(true)
+        }
+
+        if let rewriteSide = rewriteCommandSide {
+            if !rewriteAllowed() {
+                rewriteDoubleTap.reset()
+                rewriteTapPressedAt = nil
+            } else if released == rewriteSide {
+                let timestamp = now()
+                let holdDuration = rewriteTapPressedAt.map { timestamp - $0 }
+                rewriteTapPressedAt = nil
+                if rewriteDoubleTap.registerTap(at: timestamp, holdDuration: holdDuration) {
+                    rewriteTriggered()
+                }
+            } else if previous == rewriteSide && commandGesture.pending != rewriteSide {
+                rewriteTapPressedAt = nil
+                rewriteDoubleTap.reset()
+            } else if previous != rewriteSide && commandGesture.pending == rewriteSide {
+                rewriteTapPressedAt = now()
+            } else if released != nil && released != rewriteSide {
+                rewriteTapPressedAt = nil
+                rewriteDoubleTap.reset()
             }
         }
     }
@@ -275,16 +412,33 @@ final class HotKey {
         holdDelay = nil
     }
 
-    func resetCommandGesture() {
-        commandGesture.reset()
+    private func resetDictationCommandGesture() {
         cancelHoldDelay()
         commandRecording = false
+    }
+
+    private func interruptDictationCommandGesture() {
+        let wasRecording = commandRecording
+        resetDictationCommandGesture()
+        if wasRecording { interruptRecording() }
+    }
+
+    func resetCommandGesture() {
+        commandGesture.reset()
+        resetDictationCommandGesture()
+        rewriteDoubleTap.reset()
+        rewriteTapPressedAt = nil
     }
 
     func interruptCommandGesture() {
         let wasRecording = commandRecording
         resetCommandGesture()
         if wasRecording { interruptRecording() }
+    }
+
+    private func updateCommandTapLifecycle() {
+        guard commandSide == nil, rewriteCommandSide == nil else { return }
+        removeCommandTap()
     }
 
     private func removeCommandTap() {
@@ -294,6 +448,7 @@ final class HotKey {
         commandSource = nil
         commandTap = nil
         commandSide = nil
+        rewriteCommandSide = nil
     }
 
     static func selfCheck() async throws {

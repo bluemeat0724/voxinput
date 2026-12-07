@@ -196,7 +196,7 @@ struct CloudProfile: Codable {
             defer { try? reader.close() }
             let data = try reader.read(upToCount: fileLimit + 1) ?? Data()
             guard data.count <= fileLimit else {
-                throw AudioInputError("\(source.title)配置文件超过大小上限。请在设置的「语音识别」中重新保存。")
+                throw AudioInputError("\(source.title)配置文件超过大小上限。请在设置的「模型服务」中重新保存。")
             }
             return try JSONDecoder().decode(Self.self, from: data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
@@ -208,7 +208,7 @@ struct CloudProfile: Codable {
         } catch let error as AudioInputError {
             throw error
         } catch {
-            throw AudioInputError("无法读取\(source.title)配置。请在设置的「语音识别」中重新保存。")
+            throw AudioInputError("无法读取\(source.title)配置。请在设置的「模型服务」中重新保存。")
         }
     }
 

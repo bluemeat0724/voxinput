@@ -19,7 +19,7 @@ enum RefineGesture {
         awaitingSecondPress: Bool
     ) -> Decision {
         switch state {
-        case .recognizing, .refining, .writing:
+        case .recognizing, .refining, .rewriting, .writing:
             return .ignore
         case .recording:
             if mode == .toggle { return pressed ? .stopRecording : .ignore }
@@ -56,7 +56,7 @@ enum RefineGesture {
         try check(.hold, .idle, true, false, false, .ignore)
         try check(.hold, .recording, true, false, false, .stopRecording)
         try check(.hold, .recording, true, true, false, .ignore)
-        for state: DictationController.State in [.recognizing, .refining, .writing] {
+        for state: DictationController.State in [.recognizing, .refining, .rewriting, .writing] {
             try check(.toggle, state, true, true, false, .ignore)
             try check(.toggle, state, true, true, true, .ignore)
             try check(.hold, state, true, true, false, .ignore)

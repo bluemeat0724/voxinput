@@ -3,6 +3,33 @@ import ApplicationServices
 import Carbon
 import os
 
+enum FocusedTextFailure: Error, Equatable {
+    case accessibilityDenied
+    case noFocusedInput
+    case secureField
+    case unreadableInput
+    case emptyInput
+    case emptySelection
+    case textTooLong
+
+    var title: String {
+        switch self {
+        case .accessibilityDenied: "需要辅助功能权限"
+        case .noFocusedInput: "未检测到输入框"
+        case .secureField: "密码框不支持改写"
+        case .unreadableInput: "无法读取输入框内容"
+        case .emptyInput: "输入框为空"
+        case .emptySelection: "选中内容为空"
+        case .textTooLong: "内容过长，无法改写"
+        }
+    }
+}
+
+struct FocusedTextSnapshot {
+    let credential: InsertionCredential
+    let isSelection: Bool
+}
+
 @MainActor
 struct TextInserter {
     private static let axTimeout: Float = 0.25
@@ -22,6 +49,99 @@ struct TextInserter {
         }
         // Electron exposes this opt-in for third-party accessibility clients.
         _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    func captureFocusedText() async -> Result<FocusedTextSnapshot, FocusedTextFailure> {
+        guard AXIsProcessTrusted() else {
+            return .failure(.accessibilityDenied)
+        }
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != ProcessInfo.processInfo.processIdentifier else {
+            return .failure(.noFocusedInput)
+        }
+        prepareFocusedApplication()
+        let app = applicationElement(pid)
+
+        func sampleFocus() -> (focus: AXUIElement, field: AXUIElement, value: String?)? {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let focus = element(kAXFocusedUIElementAttribute, of: app) else { return nil }
+            let field = editableField(for: focus)
+            return (focus, field, stringAttribute(kAXValueAttribute, of: field))
+        }
+
+        var sampled = sampleFocus()
+        if sampled == nil || sampled?.value == nil {
+            try? await Task.sleep(for: .seconds(InsertionConfirmation.interval))
+            if let retry = sampleFocus() {
+                sampled = retry
+            }
+        }
+        guard let (focus, field, value) = sampled else {
+            return .failure(.noFocusedInput)
+        }
+        if isSecureField(focus, field: field) {
+            return .failure(.secureField)
+        }
+        guard isEditable(focus, field: field) else {
+            return .failure(.noFocusedInput)
+        }
+        let selection = selectedRange(of: field)
+        let resolved = Self.resolveFocusedText(
+            value: value,
+            selection: selection,
+            placeholder: { self.stringAttribute(kAXPlaceholderValueAttribute, of: field) },
+            domClasses: {
+                let fieldClasses = self.attribute("AXDOMClassList", of: field) as? [String] ?? []
+                if CFEqual(focus, field) { return fieldClasses }
+                let focusClasses = self.attribute("AXDOMClassList", of: focus) as? [String] ?? []
+                return fieldClasses + focusClasses
+            }
+        )
+        switch resolved {
+        case .success(let extracted):
+            let credential = InsertionCredential(
+                pid: pid, focus: focus, field: field,
+                transcript: extracted.text, utf16Range: extracted.range
+            )
+            return .success(FocusedTextSnapshot(credential: credential, isSelection: extracted.isSelection))
+        case .failure(let failure):
+            return .failure(failure)
+        }
+    }
+
+    static func resolveFocusedText(
+        value: String?, selection: NSRange?,
+        placeholder: () -> String?, domClasses: () -> [String],
+        maxBytes: Int = CorrectionClient.textLimit
+    ) -> Result<(text: String, range: NSRange, isSelection: Bool), FocusedTextFailure> {
+        guard let value else { return .failure(.unreadableInput) }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .failure(.emptyInput) }
+        let emptyClasses: Set<String> = ["ql-blank", "is-editor-empty", "is-empty"]
+        if domClasses().contains(where: { emptyClasses.contains($0) }) {
+            return .failure(.emptyInput)
+        }
+        if selection == nil || selection?.length == 0,
+           let placeholderText = placeholder()?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !placeholderText.isEmpty, trimmed == placeholderText {
+            return .failure(.emptyInput)
+        }
+        let fullLength = InsertionSafety.utf16Length(value)
+        if let selection, selection.length > 0,
+           InsertionSafety.isValidRange(selection, utf16Count: fullLength),
+           let selected = InsertionSafety.text(in: value, range: selection) {
+            guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(.emptySelection)
+            }
+            guard selected.utf8.count <= maxBytes else {
+                return .failure(.textTooLong)
+            }
+            return .success((selected, selection, true))
+        }
+        guard value.utf8.count <= maxBytes else {
+            return .failure(.textTooLong)
+        }
+        return .success((value, NSRange(location: 0, length: fullLength), false))
     }
 
     func insert(_ text: String) async throws -> InsertionOutcome {
@@ -425,6 +545,13 @@ struct TextInserter {
         var writable = DarwinBoolean(false)
         return AXUIElementIsAttributeSettable(element, name as CFString, &writable) == .success
             && writable.boolValue
+    }
+
+    private func isSecureField(_ focus: AXUIElement, field: AXUIElement) -> Bool {
+        let candidates = CFEqual(focus, field) ? [focus] : [focus, field]
+        return candidates.contains {
+            (attribute(kAXSubroleAttribute, of: $0) as? String) == kAXSecureTextFieldSubrole
+        }
     }
 
     private func isEditable(_ focus: AXUIElement, field: AXUIElement) -> Bool {

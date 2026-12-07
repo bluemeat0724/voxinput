@@ -7,18 +7,21 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
     private let candidate = NSTextField(labelWithString: "")
     private let hint = NSTextField(wrappingLabelWithString: "")
     private let saveButton = NSButton(title: "保存", target: nil, action: nil)
+    private let defaultShortcut: String
     private let save: (String) throws -> Void
     private var monitor: Any?
     private var activeShortcut = ""
     private var pending: String?
     private var commandGesture = CommandGesture()
 
-    init(save: @escaping (String) throws -> Void) {
+    init(title: String = "修改听写快捷键", defaultShortcut: String = Configuration.defaultHotKey,
+         save: @escaping (String) throws -> Void) {
+        self.defaultShortcut = defaultShortcut
         self.save = save
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 174),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
-        window.title = "修改听写快捷键"
+        window.title = title
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -115,7 +118,7 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
 
     func showCurrentShortcut() { preview(activeShortcut) }
 
-    @objc private func restoreDefault() { preview(Configuration.defaultHotKey) }
+    @objc private func restoreDefault() { preview(defaultShortcut) }
 
     @objc private func cancelEditing() { close() }
 
