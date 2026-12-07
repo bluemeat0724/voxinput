@@ -100,7 +100,11 @@ final class App: NSObject, NSApplicationDelegate {
         do {
             source = Source(rawValue: preferences.string(forKey: "source") ?? "") ?? .local
             mode = Configuration.Mode(rawValue: preferences.string(forKey: "mode") ?? "") ?? .toggle
-            preferences.register(defaults: [Self.senseVoiceITNKey: true, ScreenGlow.enabledKey: true])
+            preferences.register(defaults: [
+                Self.senseVoiceITNKey: true,
+                ScreenGlow.enabledKey: true,
+                AppUpdateClient.includePrereleasesKey: true,
+            ])
             if LocalModel.preferred == .senseVoiceCoreML, !preferences.bool(forKey: Self.coreMLDefaultsKey) {
                 preferences.set(LocalModel.preferred.rawValue, forKey: Self.localModelKey)
                 preferences.set(true, forKey: Self.senseVoiceITNKey)
@@ -417,6 +421,10 @@ final class App: NSObject, NSApplicationDelegate {
                 self.cancelSecondPress()
                 self.refreshMenu()
                 return saved
+            }, onPrepareTerminateForUpdate: { [weak self] in
+                guard let self, self.controller?.state == .idle else { return false }
+                self.cancelSecondPress()
+                return true
             })
         }
         refreshMenu()

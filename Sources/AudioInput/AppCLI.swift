@@ -112,6 +112,9 @@ extension App {
             print("Overlay layout and presentation checks passed.")
             try await TextInserter.selfCheck()
             print("Editable input and clipboard fallback check passed.")
+            try await AppUpdateClient.selfCheck()
+            try AppInstaller.selfCheck()
+            print("App version, update check, checksum, and installer checks passed.")
             return
         }
         if arguments.count == 4, arguments[1] == "--verify-coreml" {

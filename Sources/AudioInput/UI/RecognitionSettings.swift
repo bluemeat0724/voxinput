@@ -6,7 +6,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private typealias Recognize = ([Float]) async throws -> String
 
     private enum Page: Int, CaseIterable {
-        case general, recognition, enhancement, correction, dictionary, memory
+        case general, recognition, enhancement, correction, dictionary, memory, about
 
         var title: String {
             switch self {
@@ -16,6 +16,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             case .correction: "纠错模型"
             case .dictionary: "词典"
             case .memory: "Memory"
+            case .about: "关于"
             }
         }
 
@@ -27,6 +28,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             case .correction: "text.magnifyingglass"
             case .dictionary: "book"
             case .memory: "text.alignleft"
+            case .about: "info.circle"
             }
         }
     }
@@ -83,6 +85,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private let manageMemory = NSButton(title: "管理 Memory…", target: nil, action: nil)
     private let memoryStatus = NSTextField(wrappingLabelWithString: "")
     private let memorySettings: MemorySettingsView
+    private let aboutSettings: AboutSettingsView
     private let glow = NSButton(checkboxWithTitle: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
     private let save = NSButton(title: "保存", target: nil, action: nil)
     private let cloud = NSStackView()
@@ -130,7 +133,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
          onEnhancementChange: @escaping (EnhancementSettings) -> Void,
          onSaveCorrectionProviders: @escaping ([CorrectionProvider]) throws -> Void,
          onSaveDictionary: @escaping ([DictionaryEntry]) throws -> [DictionaryEntry],
-         onSaveMemory: @escaping (String) throws -> String) {
+         onSaveMemory: @escaping (String) throws -> String,
+         onPrepareTerminateForUpdate: @escaping () -> Bool) {
         self.model = model
         self.preferences = preferences
         self.recognizeLocal = recognizeLocal
@@ -144,6 +148,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         correctionSettings = CorrectionSettingsView(onSave: onSaveCorrectionProviders)
         dictionarySettings = DictionarySettingsView(onSave: onSaveDictionary)
         memorySettings = MemorySettingsView(onSave: onSaveMemory)
+        aboutSettings = AboutSettingsView(preferences: preferences,
+                                          onPrepareTerminateForUpdate: onPrepareTerminateForUpdate)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 460),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
@@ -274,6 +280,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
             makePage(.correction, with: [correctionSettings], fill: [correctionSettings]),
             makePage(.dictionary, with: [dictionarySettings], fill: [dictionarySettings]),
             makePage(.memory, with: [memorySettings], fill: [memorySettings]),
+            makePage(.about, with: [aboutSettings], fill: [aboutSettings]),
         ]
         NSLayoutConstraint.activate([
             correctionRow.widthAnchor.constraint(lessThanOrEqualTo: pages[Page.enhancement.rawValue].widthAnchor),
@@ -457,6 +464,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         correctionSettings.update(providers: correctionProviders, loadError: correctionProfilesError, editable: editable)
         dictionarySettings.update(entries: dictionaryEntries, loadError: dictionaryError, editable: editable)
         memorySettings.update(content: memory, loadError: memoryError, editable: editable)
+        aboutSettings.update(editable: editable)
         enableCorrection.state = enhancement.correctionEnabled ? .on : .off
         enableCorrection.isEnabled = editable
         correctionProvider.isEnabled = editable && correctionProvider.numberOfItems > 1
