@@ -51,6 +51,7 @@ enum RefineGesture {
         try check(.toggle, .idle, true, true, false, .waitForSecondPress)
         try check(.toggle, .idle, true, false, true, .ignore)
         try check(.toggle, .idle, true, true, true, .refine)
+        try check(.toggle, .idle, false, true, true, .refine) // The first click qualified before shortcut expiry.
         try check(.hold, .idle, true, true, false, .startRecording)
         try check(.hold, .idle, true, true, true, .startRecording)
         try check(.hold, .idle, true, false, false, .ignore)

@@ -595,7 +595,7 @@ final class App: NSObject, NSApplicationDelegate {
         guard let controller, let shortcut else { return }
         statusMenu?.update(
             state: controller.state, source: source, localModel: localKind,
-            hotKey: shortcut.name, canRefine: canRefine,
+            hotKey: shortcut.name, canRefine: canRefine(),
             rewriteEnabled: rewrite.enabled,
             rewriteHotKey: rewrite.shortcut,
             rewriteTemplates: rewriteTemplates,
@@ -613,8 +613,8 @@ final class App: NSObject, NSApplicationDelegate {
         )
     }
 
-    private var canRefine: Bool {
-        guard controller?.state == .idle, let take = refineStore.current() else { return false }
+    private func canRefine(forShortcut: Bool = false) -> Bool {
+        guard controller?.state == .idle, let take = refineStore.current(forShortcut: forShortcut) else { return false }
         return rerecognitionSource(for: take) != nil || selectedCorrection != nil
     }
 
@@ -639,7 +639,7 @@ final class App: NSObject, NSApplicationDelegate {
         let decision = RefineGesture.decision(
             mode: controller.state == .recording ? recordingMode : mode,
             state: controller.state,
-            refinable: canRefine,
+            refinable: canRefine(forShortcut: true),
             pressed: pressed,
             awaitingSecondPress: awaitingSecondPress
         )

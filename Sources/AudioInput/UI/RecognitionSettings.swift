@@ -785,7 +785,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         memoryStatus.isHidden = !enhancement.usesMemory || memorySettings.hasSavedContent
         memoryStatus.stringValue = localized(memorySettings.loadError == nil ? "待配置。请填写 Memory。" : "Memory 读取失败。")
         if generalSettings.selectedMode == .toggle {
-            enhancementGesture.stringValue = localized("听写完成后，双击快捷键或从菜单选「增强上次听写」。")
+            enhancementGesture.stringValue = localized("听写完成后 20 秒内可双击快捷键，或在 5 分钟内从菜单选「增强上次听写」。")
         } else {
             enhancementGesture.stringValue = localized("听写完成后，从菜单选「增强上次听写」。")
         }

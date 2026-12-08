@@ -37,7 +37,7 @@
 2. 在「双击增强」中打开所需开关并选择接收服务：
    - **云端 ASR 重识别**仅用于本地听写结果；开启后新录音会在内存中保留 5 分钟，触发时发送至所选语音服务。
    - **大模型纠错**会发送转写文本；若启用「使用词典」或「使用 Memory」，已保存的相关内容会随纠错请求一并发送。
-3. 在切换模式下双击快捷键，或从菜单栏选择「增强上次听写」（按住说话模式请使用菜单项）。若当前无法安全替换，可在菜单栏查看并复制增强结果。
+3. 在切换模式下，听写完成后 20 秒内可双击快捷键。两种模式都可以在 5 分钟内从菜单栏选择「增强上次听写」。若当前无法安全替换，可在菜单栏查看并复制增强结果。
 
 ### 更多文档
 
@@ -73,7 +73,7 @@
 2. Enable the desired toggles and select target services in **Enhance**:
    - **Cloud ASR re-recognition** applies only to local dictations; when enabled, recent audio is kept in memory for 5 minutes and sent to the selected ASR service when triggered.
    - **LLM correction** sends the transcribed text; if **Use Dictionary** or **Use Memory** is enabled, relevant saved entries are included with the request.
-3. Double-tap the shortcut in toggle mode, or choose **Enhance Last Dictation** from the menu bar (use the menu item in push-to-talk mode). If safe replacement is unavailable, you can view and copy the result from the menu bar.
+3. In toggle mode, double-tap the shortcut within 20 seconds of dictating. In either mode, choose **Enhance Last Dictation** from the menu bar within 5 minutes. If safe replacement is unavailable, you can view and copy the result from the menu bar.
 
 ### Documentation
 

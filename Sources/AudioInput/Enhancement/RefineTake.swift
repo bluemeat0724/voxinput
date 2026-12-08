@@ -3,6 +3,7 @@ import Foundation
 @MainActor
 final class RefineTakeStore {
     static let lifetime: TimeInterval = 5 * 60
+    static let shortcutLifetime: TimeInterval = 20
 
     struct Take {
         let source: Configuration.Source
@@ -35,8 +36,10 @@ final class RefineTakeStore {
         TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
     }
 
-    func current(now: TimeInterval? = nil) -> Take? {
-        prune(now: now ?? clock())
+    func current(now: TimeInterval? = nil, forShortcut: Bool = false) -> Take? {
+        let now = now ?? clock()
+        prune(now: now)
+        if forShortcut, let take, now - take.capturedAt >= Self.shortcutLifetime { return nil }
         return take
     }
 
@@ -127,6 +130,12 @@ final class RefineTakeStore {
         guard store.current(now: start) != nil, store.current(now: start + Self.lifetime - 0.001) != nil else {
             throw AudioInputError("A fresh local take should remain available before five minutes.")
         }
+        guard store.current(now: start + Self.shortcutLifetime - 0.001, forShortcut: true) != nil,
+              store.current(now: start + Self.shortcutLifetime, forShortcut: true) == nil,
+              let menuLease = store.begin(now: start + Self.shortcutLifetime)?.1 else {
+            throw AudioInputError("Shortcut expiry must leave the take available for manual enhancement.")
+        }
+        store.release(menuLease)
         guard let first = store.begin(now: start + 1) else {
             throw AudioInputError("Could not begin a refine lease for a valid take.")
         }

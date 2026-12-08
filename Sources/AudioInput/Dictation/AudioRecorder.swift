@@ -1,4 +1,6 @@
 import AVFoundation
+import Combine
+import CoreAudio
 import Foundation
 
 @MainActor
@@ -6,35 +8,78 @@ final class AudioRecorder {
     nonisolated static let sampleRate = 16_000
     nonisolated static let maxSeconds = 120
     private var engine: AVAudioEngine?
+    private var engineInputDevice: AudioDeviceID?
+    private var engineGeneration: UInt64 = 0
+    private var deviceChange: AnyCancellable?
     private var capture: Capture?
     private var tappedInput: AVAudioInputNode?
-    private var deviceChange: (any NSObjectProtocol)?
-    private var recordingID: UUID?
+    private var interrupted: (@MainActor @Sendable () -> Void)?
     private var recovery: Task<Void, Never>?
     private var restarts = 0
 
     func start(interrupted: @escaping @MainActor @Sendable () -> Void) throws {
-        let engine = AVAudioEngine()
-        let capture = Capture()
-        self.engine = engine
+        try startCapture(inputDevice: Self.defaultInputDevice(), interrupted: interrupted, start: startEngine)
+    }
+
+    private func startCapture(
+        inputDevice: AudioDeviceID?, interrupted: @escaping @MainActor @Sendable () -> Void,
+        start: (AVAudioEngine, Capture) throws -> Void
+    ) throws {
+        var capture = Capture()
         self.capture = capture
-        let id = UUID()
-        recordingID = id
+        self.interrupted = interrupted
         restarts = 0
-        deviceChange = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            // AVAudioEngine can post on an internal queue; return before touching its graph.
-            Task { @MainActor in
-                guard let self, self.recordingID == id, self.recovery == nil else { return }
-                self.recovery = Task { await self.recover(interrupted: interrupted) }
+        if let engine, !engine.isRunning, let inputDevice, engineInputDevice == inputDevice {
+            do {
+                try start(engine, capture)
+                return
+            } catch {
+                discardEngine()
+                _ = capture.finish()
+                capture = Capture()
+                self.capture = capture
             }
         }
-        do { try startEngine(engine, capture: capture) }
+        let engine = replaceEngine(inputDevice: inputDevice)
+        do { try start(engine, capture) }
         catch {
+            discardEngine()
             _ = stop()
             throw error
         }
+    }
+
+    private func replaceEngine(inputDevice: AudioDeviceID?) -> AVAudioEngine {
+        discardEngine()
+        let engine = AVAudioEngine()
+        self.engine = engine
+        engineInputDevice = inputDevice
+        let generation = engineGeneration
+        deviceChange = NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange, object: engine)
+            .sink { @Sendable [weak self] _ in
+                // Return from AVAudioEngine's notification before touching its graph.
+                Task { @MainActor in
+                    guard let self, self.engineGeneration == generation, let engine = self.engine else { return }
+                    self.engineInputDevice = nil
+                    if self.capture == nil {
+                        self.discardEngine()
+                    } else if !engine.isRunning, self.recovery == nil {
+                        self.recovery = Task { await self.recover() }
+                    }
+                }
+            }
+        return engine
+    }
+
+    private static func defaultInputDevice() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+        )
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
+        return status == noErr && device != kAudioObjectUnknown ? device : nil
     }
 
     private func startEngine(_ engine: AVAudioEngine, capture: Capture) throws {
@@ -50,38 +95,45 @@ final class AudioRecorder {
         try engine.start()
     }
 
-    private func recover(interrupted: @MainActor @Sendable () -> Void) async {
-        guard !Task.isCancelled, let engine, let capture else { return }
-        while !engine.isRunning, restarts < 3 {
+    private func recover() async {
+        guard !Task.isCancelled, let capture else { return }
+        while engine?.isRunning != true, restarts < 3 {
             // ponytail: bounded retries while Bluetooth settles; a longer outage ends this take.
             restarts += 1
             do { try await Task.sleep(for: .milliseconds(250)) }
             catch { return }
             guard !Task.isCancelled else { return }
-            if engine.isRunning { break }
-            engine.stop()
-            tappedInput?.removeTap(onBus: 0)
-            tappedInput = nil
+            if engine?.isRunning == true { break }
+            let engine = replaceEngine(inputDevice: Self.defaultInputDevice())
             do { try startEngine(engine, capture: capture) }
-            catch { continue }
+            catch { discardEngine() }
         }
         recovery = nil
-        if !engine.isRunning { interrupted() }
+        if engine?.isRunning != true { interrupted?() }
     }
 
     func stop() -> [Float] {
-        recordingID = nil
         recovery?.cancel()
         recovery = nil
-        if let deviceChange { NotificationCenter.default.removeObserver(deviceChange) }
-        deviceChange = nil
-        engine?.stop()
-        tappedInput?.removeTap(onBus: 0)
-        tappedInput = nil
-        engine = nil
+        interrupted = nil
+        stopEngine()
         let samples = capture?.finish() ?? []
         capture = nil
         return samples
+    }
+
+    private func stopEngine() {
+        engine?.stop()
+        tappedInput?.removeTap(onBus: 0)
+        tappedInput = nil
+    }
+
+    private func discardEngine() {
+        engineGeneration &+= 1
+        deviceChange = nil
+        stopEngine()
+        engine = nil
+        engineInputDevice = nil
     }
 
     nonisolated static func wav(_ samples: [Float]) -> Data {
@@ -130,7 +182,33 @@ final class AudioRecorder {
         return wav
     }
 
-    nonisolated static func selfCheck() throws {
+    static func selfCheck() throws {
+        let recorder = AudioRecorder()
+        try recorder.startCapture(inputDevice: 1, interrupted: {}) { _, _ in }
+        let originalEngine = recorder.engine
+        let originalCapture = recorder.capture
+        _ = recorder.stop()
+        try recorder.startCapture(inputDevice: 1, interrupted: {}) { _, _ in }
+        guard recorder.engine === originalEngine, recorder.capture !== originalCapture else {
+            throw AudioInputError("Recording should reuse the stopped engine with a fresh capture.")
+        }
+        _ = recorder.stop()
+        try recorder.startCapture(inputDevice: 2, interrupted: {}) { _, _ in }
+        let changedEngine = recorder.engine
+        guard changedEngine !== originalEngine else {
+            throw AudioInputError("Recording on a different input device must rebuild the engine.")
+        }
+        _ = recorder.stop()
+        var attempts = 0
+        try recorder.startCapture(inputDevice: 2, interrupted: {}) { engine, _ in
+            attempts += 1
+            if engine === changedEngine { throw AudioInputError("Simulated cached engine failure.") }
+        }
+        guard attempts == 2, recorder.engine !== changedEngine else {
+            throw AudioInputError("A failed cached engine must retry once with a fresh engine.")
+        }
+        _ = recorder.stop()
+
         let capture = Capture()
         for (rate, value) in [(16_000.0, Float(0.25)), (48_000.0, Float(-0.25))] {
             let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!

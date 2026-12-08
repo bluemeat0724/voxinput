@@ -391,7 +391,7 @@
 "词典读取失败。" = "Could not read the dictionary.";
 "待配置。请填写 Memory。" = "Add content to set up Memory.";
 "Memory 读取失败。" = "Could not read Memory.";
-"听写完成后，双击快捷键或从菜单选「增强上次听写」。" = "After dictating, double-tap the shortcut or choose Enhance Last Dictation from the menu.";
+"听写完成后 20 秒内可双击快捷键，或在 5 分钟内从菜单选「增强上次听写」。" = "Double-tap the shortcut within 20 seconds of dictating, or choose Enhance Last Dictation from the menu within 5 minutes.";
 "听写完成后，从菜单选「增强上次听写」。" = "After dictating, choose Enhance Last Dictation from the menu.";
 "\n两项都可用时，先重识别，再纠错。" = "\nWhen both are available, re-transcription runs before correction.";
 "已保存%@。" = "Saved %@.";
