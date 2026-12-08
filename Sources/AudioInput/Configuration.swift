@@ -11,7 +11,9 @@ struct Configuration {
         case deepSeek = "deepseek"
         case gemini
 
-        var title: String {
+        var title: String { titleText.string }
+
+        var titleText: InterfaceText {
             switch self {
             case .local: "本地模型"
             case .plan: "千问 · Token Plan"

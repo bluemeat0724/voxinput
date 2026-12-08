@@ -93,7 +93,7 @@ struct QwenRecognizer {
             " (request \(requestID))"
         } else { "" }
         guard (200..<300).contains(http.statusCode) else {
-            let hint = switch (http.statusCode, result?.code) {
+            let hint: InterfaceText = switch (http.statusCode, result?.code) {
             case (401, _): "请检查 API Key。"
             case (403, "Endpoint.AccessDenied"): "当前 Key 无权访问该端点。请检查 Base URL 和工作空间权限。"
             case (403, _): "当前 Key 无权使用此服务。请检查计费方式和服务权限。"
@@ -106,7 +106,7 @@ struct QwenRecognizer {
             throw AudioInputError("Qwen ASR response did not contain output.text\(context).")
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AudioInputError("No speech was recognized.", noSpeech: true)
+            throw AudioInputError("未识别到语音。", reason: .noSpeech)
         }
         return text
     }
@@ -140,8 +140,8 @@ extension URLSession {
     }
 
     func boundedBytes(for request: URLRequest, limit: Int,
-                      oversizedMessage: String,
-                      invalidResponseMessage: String,
+                      oversizedMessage: InterfaceText,
+                      invalidResponseMessage: InterfaceText,
                       validateStatus: ((HTTPURLResponse) throws -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
         let (bytes, response) = try await bytes(for: request, delegate: NoRedirect.shared)
         defer { bytes.task.cancel() }

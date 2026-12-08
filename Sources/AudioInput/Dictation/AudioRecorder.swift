@@ -41,7 +41,7 @@ final class AudioRecorder {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw AudioInputError("没有可用的麦克风输入。")
+            throw AudioInputError("没有可用的麦克风输入。", reason: .microphone)
         }
         input.installTap(onBus: 0, bufferSize: 2048, format: nil) { @Sendable buffer, _ in
             capture.append(buffer)

@@ -127,7 +127,7 @@ extension SupplementRecognition {
 
     private static func checkComparison() throws {
         func expect(_ actual: Bool, _ expected: Bool, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
         try expect(isIdentical("你好。", toLocal: "你好。"), true, "Identical prepared transcripts should match.")
         try expect(isIdentical("  你好。\n", toLocal: "你好。  "), true,

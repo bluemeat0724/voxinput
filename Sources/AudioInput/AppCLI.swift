@@ -3,12 +3,20 @@ import Carbon
 import Foundation
 
 extension App {
+    static func runSettingsUICheck() throws {
+        try RecognitionSettings.checkLocalizedLayout()
+        try StatusOverlay.textLayoutSelfCheck()
+        print("Bilingual settings layout and feedback wrapping checks passed.")
+    }
+
     static func runCommand(_ arguments: [String]) async throws {
         if arguments.count == 2, arguments[1] == "--dictionary-ui-check" {
             try DictionarySettingsView.selfCheck()
             return
         }
         if arguments.count == 2, arguments[1] == "--self-check" {
+            try InterfaceLanguage.selfCheck()
+            print("Interface language preferences and resources check passed.")
             if Bundle.main.bundleURL.pathExtension == "app" {
                 guard let filename = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
                       let url = Bundle.main.url(forResource: filename, withExtension: nil),
@@ -31,10 +39,10 @@ extension App {
                 return await withCheckedContinuation { pending.yield($0) }
             }, insert: { text in
                 inserted.append(text)
-                if text == failedPaste { throw AudioInputError(pasteError) }
+                if text == failedPaste { throw AudioInputError(.verbatim(pasteError)) }
                 return .copiedToClipboard
             })
-            controller.reportError = { reportedError = $0 }
+            controller.reportError = { reportedError = $0.localizedDescription }
             controller.transcriptChanged = { transcripts.append($0) }
             guard let cancelled = controller.transcribe([1]) else {
                 throw AudioInputError("Self-check could not start recognition.")
@@ -88,6 +96,7 @@ extension App {
             try FeedbackState.selfCheck()
             try RecognitionSettings.selfCheck()
             try GeneralSettingsView.selfCheck()
+            print("Live interface language refresh check passed.")
             try await RewriteSelfCheck.run()
             print("Enhancement migration, provider routing, dictionary, Memory, correction fallback, rewrite, and replacement checks passed.")
             try AudioRecorder.selfCheck()
@@ -146,7 +155,7 @@ extension App {
                 inserted = text
                 return .copiedToClipboard
             })
-            controller.reportError = { error = $0 }
+            controller.reportError = { error = $0.localizedDescription }
             for (label, samples) in [("first-short", short), ("ready-short", short), ("120s", long)] {
                 if label == "ready-short" { await preparation.value }
                 let started = ProcessInfo.processInfo.systemUptime
@@ -157,7 +166,7 @@ extension App {
                 let elapsed = ProcessInfo.processInfo.systemUptime - started
                 guard let text = inserted, text.contains("你好"), let actual = used, error == nil,
                       label == "first-short" || actual == .senseVoiceCoreML else {
-                    throw AudioInputError(error ?? "Core ML verification returned an unexpected transcript or backend.")
+                    throw AudioInputError(.verbatim(error ?? "Core ML verification returned an unexpected transcript or backend."))
                 }
                 if label == "120s", !text.hasSuffix("你好。") {
                     throw AudioInputError("The 120-second fixture lost its final words.")
@@ -189,7 +198,7 @@ extension App {
             return
         }
         guard (3...4).contains(arguments.count), command == "--transcribe" else {
-            throw AudioInputError("Usage: VoxInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, --self-check, or --dictionary-ui-check")
+            throw AudioInputError("Usage: VoxInput --transcribe WAV [MODEL_DIRECTORY], --transcribe-batch WAV..., --verify-coreml SHORT_WAV LONG_WAV, --self-check, --settings-ui-check, or --dictionary-ui-check")
         }
         let samples = try LocalRecognizer.readWAV(arguments[2])
         let sourceName = env["AUDIO_INPUT_SOURCE"] ?? "local"

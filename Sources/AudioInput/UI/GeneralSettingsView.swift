@@ -10,28 +10,29 @@ final class GeneralSettingsView: NSStackView {
     }
 
     private let sourcePicker = NSPopUpButton()
-    private let openServices = NSButton(title: "模型服务…", target: nil, action: nil)
+    private let openServices = NSButton(localizedTitle: "模型服务…", target: nil, action: nil)
     private let sourceError = NSTextField(wrappingLabelWithString: "")
     private let shortcutLabel = NSTextField(labelWithString: "")
-    private let editShortcut = NSButton(title: "修改快捷键…", target: nil, action: nil)
+    private let editShortcut = NSButton(localizedTitle: "修改快捷键…", target: nil, action: nil)
     private let modePicker = NSPopUpButton()
-    private let glow = NSButton(checkboxWithTitle: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
+    private let languagePicker = NSPopUpButton()
+    private let glow = NSButton(localizedCheckbox: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
 
-    private let enableRerecognition = NSButton(checkboxWithTitle: "云端 ASR 重识别", target: nil, action: nil)
-    private let configureRerecognition = NSButton(title: "配置…", target: nil, action: nil)
+    private let enableRerecognition = NSButton(localizedCheckbox: "云端 ASR 重识别", target: nil, action: nil)
+    private let configureRerecognition = NSButton(localizedTitle: "配置…", target: nil, action: nil)
     private let rerecognitionSummary = NSTextField(wrappingLabelWithString: "")
 
-    private let enableCorrection = NSButton(checkboxWithTitle: "大模型纠错", target: nil, action: nil)
-    private let configureCorrection = NSButton(title: "配置…", target: nil, action: nil)
+    private let enableCorrection = NSButton(localizedCheckbox: "大模型纠错", target: nil, action: nil)
+    private let configureCorrection = NSButton(localizedTitle: "配置…", target: nil, action: nil)
     private let correctionSummary = NSTextField(wrappingLabelWithString: "")
 
-    private let useDictionary = NSButton(checkboxWithTitle: "使用词典", target: nil, action: nil)
-    private let manageDictionary = NSButton(title: "管理…", target: nil, action: nil)
-    private let useMemory = NSButton(checkboxWithTitle: "使用 Memory", target: nil, action: nil)
-    private let manageMemory = NSButton(title: "管理…", target: nil, action: nil)
+    private let useDictionary = NSButton(localizedCheckbox: "使用词典", target: nil, action: nil)
+    private let manageDictionary = NSButton(localizedTitle: "管理…", target: nil, action: nil)
+    private let useMemory = NSButton(localizedCheckbox: "使用 Memory", target: nil, action: nil)
+    private let manageMemory = NSButton(localizedTitle: "管理…", target: nil, action: nil)
 
-    private let enableRewrite = NSButton(checkboxWithTitle: "双击改写", target: nil, action: nil)
-    private let configureRewrite = NSButton(title: "配置…", target: nil, action: nil)
+    private let enableRewrite = NSButton(localizedCheckbox: "双击改写", target: nil, action: nil)
+    private let configureRewrite = NSButton(localizedTitle: "配置…", target: nil, action: nil)
     private let rewriteSummary = NSTextField(wrappingLabelWithString: "")
 
     private let preferences: UserDefaults
@@ -39,6 +40,7 @@ final class GeneralSettingsView: NSStackView {
     private let onOpenServices: () -> Void
     private let onEditShortcut: () -> Void
     private let onModeChange: (Configuration.Mode) -> Void
+    private let onLanguageChange: () -> Void
     private let onEnhancementChange: (EnhancementSettings) -> Void
     private let onRewriteChange: (RewriteSettings) -> Void
     private let onOpenEnhancement: () -> Void
@@ -58,6 +60,7 @@ final class GeneralSettingsView: NSStackView {
         onOpenServices: @escaping () -> Void,
         onEditShortcut: @escaping () -> Void,
         onModeChange: @escaping (Configuration.Mode) -> Void,
+        onLanguageChange: @escaping () -> Void,
         onEnhancementChange: @escaping (EnhancementSettings) -> Void,
         onRewriteChange: @escaping (RewriteSettings) -> Void,
         onOpenEnhancement: @escaping () -> Void,
@@ -70,6 +73,7 @@ final class GeneralSettingsView: NSStackView {
         self.onOpenServices = onOpenServices
         self.onEditShortcut = onEditShortcut
         self.onModeChange = onModeChange
+        self.onLanguageChange = onLanguageChange
         self.onEnhancementChange = onEnhancementChange
         self.onRewriteChange = onRewriteChange
         self.onOpenEnhancement = onOpenEnhancement
@@ -83,7 +87,7 @@ final class GeneralSettingsView: NSStackView {
 
         sourcePicker.target = self
         sourcePicker.action = #selector(changeSource)
-        sourcePicker.setAccessibilityLabel("当前识别来源")
+        sourcePicker.setLocalizedAccessibilityLabel("当前识别来源")
         sourcePicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         openServices.target = self
         openServices.action = #selector(clickOpenServices)
@@ -95,17 +99,26 @@ final class GeneralSettingsView: NSStackView {
         editShortcut.target = self
         editShortcut.action = #selector(clickEditShortcut)
 
-        modePicker.addItems(withTitles: ["按一下开始／结束", "按住说话"])
+        modePicker.addLocalizedItem("按一下开始／结束")
+        modePicker.addLocalizedItem("按住说话")
         modePicker.selectItem(at: initialMode == .toggle ? 0 : 1)
         modePicker.target = self
         modePicker.action = #selector(changeHotKeyMode)
-        modePicker.setAccessibilityLabel("快捷键触发")
+        modePicker.setLocalizedAccessibilityLabel("快捷键触发")
+
+        for language in InterfaceLanguage.allCases {
+            languagePicker.addLocalizedItem(language.name).representedObject = language
+        }
+        languagePicker.selectItem(at: InterfaceLanguage.allCases.firstIndex(of: .load(from: preferences)) ?? 0)
+        languagePicker.target = self
+        languagePicker.action = #selector(changeLanguage)
+        languagePicker.setLocalizedAccessibilityLabel("界面语言")
 
         glow.state = preferences.object(forKey: ScreenGlow.enabledKey) as? Bool == false ? .off : .on
         glow.target = self
         glow.action = #selector(changeGlow)
-        glow.setAccessibilityLabel("轻微边缘光效")
-        glow.setAccessibilityHelp("只在录音开始或结束时显示一次低透明边缘光晕，不会全屏闪烁。系统开启“减少动态效果”时会自动跳过。")
+        glow.setLocalizedAccessibilityLabel("轻微边缘光效")
+        glow.setLocalizedAccessibilityHelp("只在录音开始或结束时显示一次低透明边缘光晕，不会全屏闪烁。系统开启“减少动态效果”时会自动跳过。")
 
         for toggle in [enableRerecognition, enableCorrection, useDictionary, useMemory] {
             toggle.target = self
@@ -120,10 +133,10 @@ final class GeneralSettingsView: NSStackView {
             (configureRewrite, #selector(clickOpenRewrite), "配置双击改写"),
             (manageDictionary, #selector(clickOpenDictionary), "管理词典"),
             (manageMemory, #selector(clickOpenMemory), "管理 Memory"),
-        ] {
+        ] as [(NSButton, Selector, InterfaceText)] {
             button.target = self
             button.action = action
-            button.setAccessibilityLabel(label)
+            button.setLocalizedAccessibilityLabel(label)
         }
         for button in [manageDictionary, manageMemory] {
             button.controlSize = .small
@@ -134,23 +147,27 @@ final class GeneralSettingsView: NSStackView {
             summary.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         }
 
-        let sourceRow = NSStackView(views: [NSTextField(labelWithString: "识别来源"), sourcePicker, openServices])
+        let sourceRow = NSStackView(views: [NSTextField(localizedLabel: "识别来源"), sourcePicker, openServices])
         sourceRow.spacing = 8
         sourceRow.alignment = .firstBaseline
 
-        let shortcutRow = NSStackView(views: [NSTextField(labelWithString: "听写快捷键"), shortcutLabel, editShortcut])
+        let shortcutRow = NSStackView(views: [NSTextField(localizedLabel: "听写快捷键"), shortcutLabel, editShortcut])
         shortcutRow.spacing = 10
         shortcutRow.alignment = .firstBaseline
 
-        let modeRow = NSStackView(views: [NSTextField(labelWithString: "快捷键触发"), modePicker])
+        let modeRow = NSStackView(views: [NSTextField(localizedLabel: "快捷键触发"), modePicker])
         modeRow.spacing = 10
         modeRow.alignment = .firstBaseline
+
+        let languageRow = NSStackView(views: [NSTextField(localizedLabel: "界面语言"), languagePicker])
+        languageRow.spacing = 10
+        languageRow.alignment = .firstBaseline
 
         let separator = NSBox()
         separator.boxType = .separator
         separator.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        let quickHeading = NSTextField(labelWithString: "功能快捷开关")
+        let quickHeading = NSTextField(localizedLabel: "功能快捷开关")
         quickHeading.font = .systemFont(ofSize: 13, weight: .semibold)
 
         let rerecognitionRow = Self.makeToggleRow(toggle: enableRerecognition, action: configureRerecognition)
@@ -175,7 +192,7 @@ final class GeneralSettingsView: NSStackView {
         let rewriteBlock = Self.makeFeatureBlock(row: rewriteRow, summary: rewriteSummary)
 
         for view in [
-            sourceRow, sourceError, shortcutRow, modeRow, glow,
+            sourceRow, sourceError, shortcutRow, modeRow, languageRow, glow,
             separator, quickHeading, rerecognitionBlock, correctionBlock, rewriteBlock,
         ] {
             addArrangedSubview(view)
@@ -210,10 +227,10 @@ final class GeneralSettingsView: NSStackView {
         enhancement: EnhancementSettings,
         rewrite: RewriteSettings,
         rewriteTemplates: [RewriteTemplate],
-        rewriteShortcutError: String?,
+        rewriteShortcutError: InterfaceText?,
         cloudSources: [Configuration.Source],
         correctionProviders: [CorrectionProvider],
-        correctionProfilesError: String?,
+        correctionProfilesError: InterfaceText?,
         editable: Bool
     ) {
         let shouldRefreshSources = activeSource != source || self.cloudSources != cloudSources
@@ -227,7 +244,7 @@ final class GeneralSettingsView: NSStackView {
         openServices.isEnabled = editable
 
         shortcutLabel.stringValue = HotKey.displayName(shortcut)
-        shortcutLabel.setAccessibilityLabel("当前快捷键，\(HotKey.displayName(shortcut, spoken: true))")
+        shortcutLabel.setLocalizedAccessibilityLabel("当前快捷键，\(HotKey.displayName(shortcut, spoken: true))")
         editShortcut.isEnabled = editable
         modePicker.isEnabled = editable
 
@@ -268,7 +285,7 @@ final class GeneralSettingsView: NSStackView {
     }
 
     func clearErrors() {
-        sourceError.stringValue = ""
+        sourceError.setText("")
         sourceError.isHidden = true
     }
 
@@ -277,9 +294,8 @@ final class GeneralSettingsView: NSStackView {
         var selectedIndex = 0
         for candidate in Configuration.Source.allCases {
             let needsSetup = candidate != .local && !cloudSources.contains(candidate)
-            let title = needsSetup ? "\(candidate.title)（待配置）" : candidate.title
-            sourcePicker.addItem(withTitle: title)
-            sourcePicker.lastItem?.representedObject = candidate
+            let title = needsSetup ? "\(candidate.titleText)（待配置）" : candidate.titleText
+            sourcePicker.addLocalizedItem(title).representedObject = candidate
             if candidate == activeSource { selectedIndex = sourcePicker.numberOfItems - 1 }
         }
         sourcePicker.selectItem(at: selectedIndex)
@@ -291,7 +307,7 @@ final class GeneralSettingsView: NSStackView {
         do {
             try onSelectSource(selected)
         } catch {
-            sourceError.stringValue = error.localizedDescription
+            sourceError.setText(InterfaceText(error: error))
             sourceError.isHidden = false
             refreshSources()
         }
@@ -300,6 +316,12 @@ final class GeneralSettingsView: NSStackView {
     @objc private func clickOpenServices() { onOpenServices() }
     @objc private func clickEditShortcut() { onEditShortcut() }
     @objc private func changeHotKeyMode() { onModeChange(selectedMode) }
+    @objc private func changeLanguage() {
+        guard let language = languagePicker.selectedItem?.representedObject as? InterfaceLanguage,
+              language != InterfaceLanguage.load(from: preferences) else { return }
+        language.save(in: preferences)
+        onLanguageChange()
+    }
     @objc private func changeGlow() { preferences.set(glow.state == .on, forKey: ScreenGlow.enabledKey) }
 
     @objc private func changeEnhancementToggle(_ sender: NSButton) {
@@ -363,49 +385,49 @@ final class GeneralSettingsView: NSStackView {
         enhancement: EnhancementSettings,
         cloudSources: [Configuration.Source],
         correctionProviders: [CorrectionProvider],
-        correctionProfilesError: String?,
+        correctionProfilesError: InterfaceText?,
         rewrite: RewriteSettings,
         rewriteTemplates: [RewriteTemplate],
-        rewriteShortcutError: String?
+        rewriteShortcutError: InterfaceText?
     ) -> Summary {
         let rerecognitionText: String
         if activeSource != .local {
-            rerecognitionText = "仅适用于本地听写。"
+            rerecognitionText = localized("仅适用于本地听写。")
         } else if let service = enhancement.cloudASRSource, cloudSources.contains(service) {
-            rerecognitionText = "重识别服务：\(service.title)"
+            rerecognitionText = localized("重识别服务：\(service.title)")
         } else {
-            rerecognitionText = "待配置。请点击右侧「配置…」选择云端语音识别服务。"
+            rerecognitionText = localized("待配置。请点击右侧「配置…」选择云端语音识别服务。")
         }
 
         let correctionText: String
         if let correctionProfilesError {
-            correctionText = correctionProfilesError
+            correctionText = correctionProfilesError.string
         } else if let id = enhancement.correctionProviderID,
                   let provider = correctionProviders.first(where: { $0.id == id }) {
-            correctionText = "服务商：\(provider.name)"
+            correctionText = localized("服务商：\(provider.name)")
         } else {
-            correctionText = "待配置。请点击右侧「配置…」选择大模型服务商。"
+            correctionText = localized("待配置。请点击右侧「配置…」选择大模型服务商。")
         }
 
         let rewriteText: String
         let rewriteWarning: Bool
-        if let rewriteShortcutError, !rewriteShortcutError.isEmpty {
-            rewriteText = rewriteShortcutError
+        if let rewriteShortcutError, !rewriteShortcutError.string.isEmpty {
+            rewriteText = rewriteShortcutError.string
             rewriteWarning = true
         } else {
-            let shortcut = "双击 \(HotKey.displayName(rewrite.shortcut))"
-            let templateName = rewrite.resolvedTemplate(in: rewriteTemplates)?.name ?? "未选择模板"
+            let shortcut = localized("双击 \(HotKey.displayName(rewrite.shortcut))")
+            let templateName = rewrite.resolvedTemplate(in: rewriteTemplates)?.displayName.string ?? localized("未选择模板")
             let providerPart: String
             if let correctionProfilesError {
-                providerPart = correctionProfilesError
+                providerPart = correctionProfilesError.string
             } else if let provider = rewrite.resolvedProvider(
                 in: correctionProviders, fallbackID: enhancement.correctionProviderID
             ) {
-                providerPart = "服务商：\(provider.name)"
+                providerPart = localized("服务商：\(provider.name)")
             } else {
-                providerPart = "服务商待配置"
+                providerPart = localized("服务商待配置")
             }
-            rewriteText = "\(shortcut) · 模板：\(templateName) · \(providerPart)"
+            rewriteText = localized("\(shortcut) · 模板：\(templateName) · \(providerPart)")
             rewriteWarning = false
         }
 
@@ -455,6 +477,24 @@ final class GeneralSettingsView: NSStackView {
               cloudActive.rewriteIsWarning,
               cloudActive.rewrite == "快捷键冲突" else {
             throw AudioInputError("General settings unconfigured or warning summaries did not match expected values.")
+        }
+
+        let language = NSPopUpButton()
+        let systemItem = language.addLocalizedItem(InterfaceLanguage.system.name)
+        let englishItem = language.addLocalizedItem(InterfaceLanguage.english.name)
+        language.select(englishItem)
+        let label = NSTextField(localizedLabel: "界面语言")
+        let draft = NSTextField(string: "未保存的草稿")
+        try InterfaceLanguage.$override.withValue(.english) {
+            InterfaceCopy.refresh()
+            guard label.stringValue == "Interface Language", systemItem.title == "System Default",
+                  language.selectedItem === englishItem, draft.stringValue == "未保存的草稿" else {
+                throw AudioInputError("Refreshing English text must keep the existing selection and draft.")
+            }
+        }
+        InterfaceCopy.refresh()
+        guard label.stringValue == "界面语言", systemItem.title == "跟随系统", language.selectedItem === englishItem else {
+            throw AudioInputError("The existing controls did not return to Chinese.")
         }
     }
 }

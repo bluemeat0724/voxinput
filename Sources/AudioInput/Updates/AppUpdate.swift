@@ -8,7 +8,7 @@ struct AppInfo: Equatable, Sendable {
         case development
         case unbundled
 
-        var title: String {
+        var title: InterfaceText {
             switch self {
             case .release: "正式版"
             case .development: "开发版"
@@ -85,17 +85,23 @@ struct AppInfo: Equatable, Sendable {
         #endif
     }
 
-    var versionDisplay: String {
+    var displayName: InterfaceText {
+        appName == "VoxInput 开发版" ? "VoxInput 开发版" : .verbatim(appName)
+    }
+
+    var versionDisplay: String { versionText.string }
+
+    private var versionText: InterfaceText {
         switch (shortVersion, buildVersion) {
         case let (short?, build?): "\(short)（Build \(build)）"
-        case let (short?, nil): short
+        case let (short?, nil): .verbatim(short)
         case let (nil, build?): "未打包（Build \(build)）"
         case (nil, nil): "未打包构建"
         }
     }
 
-    var subtitleDisplay: String {
-        "版本 \(versionDisplay) · \(channel.title)"
+    var subtitleText: InterfaceText {
+        "版本 \(versionText) · \(channel.title)"
     }
 
     var installPathDisplay: String {
@@ -104,14 +110,14 @@ struct AppInfo: Equatable, Sendable {
 
     var diagnosticsSummary: String {
         var lines = [
-            "\(appName) \(versionDisplay)",
-            "通道：\(channel.title)",
+            "\(displayName.string) \(versionDisplay)",
+            localized("通道：\(channel.title)"),
         ]
         if let bundleIdentifier {
-            lines.append("Bundle ID：\(bundleIdentifier)")
+            lines.append(localized("Bundle ID：\(bundleIdentifier)"))
         }
-        lines.append("系统：\(osVersionDescription) · \(architecture)")
-        lines.append("路径：\(installPathDisplay)")
+        lines.append(localized("系统：\(osVersionDescription) · \(architecture)"))
+        lines.append(localized("路径：\(installPathDisplay)"))
         return lines.joined(separator: "\n")
     }
 }

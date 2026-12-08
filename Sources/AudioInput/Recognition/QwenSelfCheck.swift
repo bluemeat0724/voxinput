@@ -40,7 +40,7 @@ extension QwenRecognizer {
         for (key, expected) in [
             ("denied", "请检查 API Key"),
             ("workspace-denied", "请检查 Base URL 和工作空间权限"),
-            ("empty", "No speech was recognized."),
+            ("empty", "未识别到语音。"),
             ("missing", "Qwen ASR response did not contain output.text."),
             ("oversized", "超过大小上限"),
         ] {
@@ -48,7 +48,7 @@ extension QwenRecognizer {
             let recognizer = try QwenRecognizer(source: .payAsYouGo, profile: profile, session: session)
             do {
                 _ = try await recognizer.recognize([-1, 0, 1])
-            } catch let error as AudioInputError where error.message.contains(expected) {
+            } catch let error as AudioInputError where error.message.contains(expected) && (key != "empty" || error.noSpeech) {
                 continue
             }
             throw AudioInputError("Qwen fixture failed for \(key).")

@@ -109,7 +109,7 @@ struct CorrectionClient {
         )
     }
 
-    private func complete(instructions: String, userContent: String, operation: String) async throws -> String {
+    private func complete(instructions: String, userContent: String, operation: InterfaceText) async throws -> String {
         var payload: [String: Any]
         if let level = thinking.geminiLevel {
             payload = [
@@ -159,7 +159,7 @@ struct CorrectionClient {
         return try parse(data, operation: operation)
     }
 
-    private func parse(_ data: Data, operation: String) throws -> String {
+    private func parse(_ data: Data, operation: InterfaceText) throws -> String {
         let decoder = JSONDecoder()
         let output: String?
         if isGemini {
@@ -189,8 +189,8 @@ struct CorrectionClient {
         return text
     }
 
-    private static func httpError(_ status: Int, operation: String) -> AudioInputError {
-        let reason = switch status {
+    private static func httpError(_ status: Int, operation: InterfaceText) -> AudioInputError {
+        let reason: InterfaceText = switch status {
         case 401, 403: "请检查 API Key 和模型访问权限。"
         case 402, 429: "请检查套餐额度、余额或调用频率。"
         case 400, 404: "请检查服务商地址或更新 VoxInput。"

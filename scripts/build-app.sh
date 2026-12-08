@@ -90,6 +90,7 @@ cp "$binary" "$bundle/Contents/MacOS/VoxInput"
 ln -sfn VoxInput "$bundle/Contents/MacOS/AudioInput"
 cp scripts/resources/recognition-test.wav scripts/resources/StatusVTemplate.pdf "$bundle/Contents/Resources/"
 cp Sources/AudioInput/Resources/correction-models.json "$bundle/Contents/Resources/"
+cp -R Sources/AudioInput/Resources/en.lproj Sources/AudioInput/Resources/zh-Hans.lproj "$bundle/Contents/Resources/"
 iconset="$staging/VoxInput.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do

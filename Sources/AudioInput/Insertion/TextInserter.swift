@@ -12,7 +12,7 @@ enum FocusedTextFailure: Error, Equatable {
     case emptySelection
     case textTooLong
 
-    var title: String {
+    var title: InterfaceText {
         switch self {
         case .accessibilityDenied: "需要辅助功能权限"
         case .noFocusedInput: "未检测到输入框"
@@ -174,7 +174,7 @@ struct TextInserter {
             throw AudioInputError("The clipboard changed before insertion.")
         }
         guard let paste = pasteAction(for: app, pid: pid) else {
-            throw AudioInputError("无法提交粘贴。请检查辅助功能权限。")
+            throw AudioInputError("无法提交粘贴。请检查辅助功能权限。", reason: .accessibility)
         }
         let (valueBefore, selection, hasPlaceholderBaseline) = try await Self.readInsertionBaseline {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,

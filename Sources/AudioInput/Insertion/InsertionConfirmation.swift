@@ -199,7 +199,7 @@ enum InsertionConfirmation {
     @MainActor
     static func selfCheck() async throws {
         func expect<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
 
         let before = "你好世界"

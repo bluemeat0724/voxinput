@@ -4,22 +4,22 @@ import AppKit
 final class CorrectionSettingsView: NSStackView {
     private let provider = NSPopUpButton()
     private let add = NSPopUpButton(frame: .zero, pullsDown: true)
-    private let remove = NSButton(title: "移除", target: nil, action: nil)
+    private let remove = NSButton(localizedTitle: "移除", target: nil, action: nil)
     private let name = NSTextField()
     private let base = NSTextField()
     private let key = NSSecureTextField()
     private let model = NSTextField(wrappingLabelWithString: "")
     private let thinking = NSTextField(labelWithString: "")
-    private let policy = NSButton(title: "Token Plan 使用规范", target: nil, action: nil)
-    private let test = NSButton(title: "测试模型", target: nil, action: nil)
-    private let save = NSButton(title: "保存更改", target: nil, action: nil)
+    private let policy = NSButton(localizedTitle: "Token Plan 使用规范", target: nil, action: nil)
+    private let test = NSButton(localizedTitle: "测试模型", target: nil, action: nil)
+    private let save = NSButton(localizedTitle: "保存更改", target: nil, action: nil)
     private let message = NSTextField(wrappingLabelWithString: "")
     private let editor = NSStackView()
     private let onSave: ([CorrectionProvider]) throws -> Void
     private var saved: [CorrectionProvider] = []
     private var drafts: [CorrectionProvider] = []
     private var selection: UUID?
-    private var loadError: String?
+    private var loadError: InterfaceText?
     private var editable = true
     private var testTask: Task<Void, Never>?
 
@@ -32,15 +32,15 @@ final class CorrectionSettingsView: NSStackView {
 
         provider.target = self
         provider.action = #selector(selectProvider)
-        provider.setAccessibilityLabel("大模型服务商")
-        add.addItem(withTitle: "添加服务商…")
+        provider.setLocalizedAccessibilityLabel("大模型服务商")
+        add.addLocalizedItem("添加服务商…")
         for kind in CorrectionProvider.Kind.supported {
-            let item = NSMenuItem(title: kind.title, action: #selector(addProvider(_:)), keyEquivalent: "")
+            let item = NSMenuItem(localizedTitle: kind.titleText, action: #selector(addProvider(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = kind
             add.menu?.addItem(item)
         }
-        remove.setAccessibilityLabel("移除当前大模型服务商")
+        remove.setLocalizedAccessibilityLabel("移除当前大模型服务商")
         policy.bezelStyle = .inline
         for (button, action) in [(remove, #selector(removeProvider)), (policy, #selector(openPolicy)),
                                  (test, #selector(testCorrection)), (save, #selector(saveChanges))] {
@@ -60,8 +60,8 @@ final class CorrectionSettingsView: NSStackView {
         let actions = NSStackView(views: [test, save, policy])
         actions.spacing = 8
         actions.alignment = .firstBaseline
-        test.setAccessibilityHelp("发送一段内置示例，检查当前配置和模型连通性。")
-        test.toolTip = "发送内置示例文本测试模型。"
+        test.setLocalizedAccessibilityHelp("发送一段内置示例，检查当前配置和模型连通性。")
+        InterfaceCopy.set(test, "toolTip", "发送内置示例文本测试模型。") { $0.toolTip = $1 }
 
         editor.orientation = .vertical
         editor.alignment = .leading
@@ -74,7 +74,7 @@ final class CorrectionSettingsView: NSStackView {
         for control in [providerRow, editor, actions, message] { addArrangedSubview(control) }
         NSLayoutConstraint.activate([
             providerRow.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
-            provider.widthAnchor.constraint(equalToConstant: 160),
+            provider.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
             editor.widthAnchor.constraint(equalTo: widthAnchor),
             form.widthAnchor.constraint(equalTo: editor.widthAnchor),
             model.widthAnchor.constraint(equalTo: editor.widthAnchor),
@@ -86,14 +86,14 @@ final class CorrectionSettingsView: NSStackView {
 
     required init(coder: NSCoder) { fatalError("CorrectionSettingsView is initialized in code.") }
 
-    func update(providers: [CorrectionProvider], loadError: String?, editable: Bool) {
+    func update(providers: [CorrectionProvider], loadError: InterfaceText?, editable: Bool) {
         self.editable = editable
         if saved != providers || self.loadError != loadError {
             cancelTest()
             saved = providers
             drafts = providers
             self.loadError = loadError
-            message.stringValue = loadError ?? ""
+            message.setText(loadError ?? "")
             refreshProviders()
         } else {
             refreshControls()
@@ -103,7 +103,7 @@ final class CorrectionSettingsView: NSStackView {
     func resetDrafts() {
         cancelTest()
         drafts = saved
-        message.stringValue = loadError ?? ""
+        message.setText(loadError ?? "")
         refreshProviders()
     }
 
@@ -113,14 +113,14 @@ final class CorrectionSettingsView: NSStackView {
         name.stringValue = ""
         base.stringValue = ""
         key.stringValue = ""
-        message.stringValue = ""
+        message.setText("")
     }
 
     func cancelTest() {
         guard let testTask else { return }
         testTask.cancel()
         self.testTask = nil
-        message.stringValue = ""
+        message.setText("")
         refreshControls()
     }
 
@@ -141,7 +141,7 @@ final class CorrectionSettingsView: NSStackView {
         keepDraft()
         selection = provider.selectedItem?.representedObject as? UUID
         cancelTest()
-        message.stringValue = ""
+        message.setText("")
         refreshProviders()
     }
 
@@ -152,7 +152,7 @@ final class CorrectionSettingsView: NSStackView {
         let added = CorrectionProvider(kind: kind, name: kind.title, baseURL: kind.defaultBaseURL)
         drafts.append(added)
         selection = added.id
-        message.stringValue = ""
+        message.setText("")
         refreshProviders()
         window?.makeFirstResponder(name)
     }
@@ -161,7 +161,7 @@ final class CorrectionSettingsView: NSStackView {
         guard let selectedIndex else { return }
         cancelTest()
         drafts.remove(at: selectedIndex)
-        message.stringValue = "保存后移除该服务商。"
+        message.setText("保存后移除该服务商。")
         refreshProviders()
     }
 
@@ -169,9 +169,9 @@ final class CorrectionSettingsView: NSStackView {
         keepDraft()
         do {
             try onSave(drafts)
-            message.stringValue = "已保存。"
+            message.setText("已保存。")
         } catch {
-            message.stringValue = error.localizedDescription
+            message.setText(InterfaceText(error: error))
         }
         refreshControls()
     }
@@ -189,21 +189,21 @@ final class CorrectionSettingsView: NSStackView {
         do {
             let draft = drafts[selectedIndex]
             let client = try CorrectionClient(provider: draft)
-            message.stringValue = "正在测试 \(try draft.preset.name)…"
+            message.setText("正在测试 \(try draft.preset.name)…")
             testTask = Task { [weak self] in
                 let start = ContinuousClock.now
-                let result: String
-                do { result = try await client.correct(CorrectionClient.sample) }
-                catch { result = error.localizedDescription }
+                let result: InterfaceText
+                do { result = .verbatim(try await client.correct(CorrectionClient.sample)) }
+                catch { result = InterfaceText(error: error) }
                 guard let self, !Task.isCancelled else { return }
                 let elapsed = start.duration(to: .now).components
                 let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-                self.message.stringValue = "耗时 \(String(format: "%.2f", seconds)) 秒\n\(result)"
+                self.message.setText("耗时 \(String(format: "%.2f", seconds)) 秒\n\(result)")
                 self.testTask = nil
                 self.refreshControls()
             }
         } catch {
-            message.stringValue = error.localizedDescription
+            message.setText(InterfaceText(error: error))
         }
         refreshControls()
     }
@@ -212,18 +212,22 @@ final class CorrectionSettingsView: NSStackView {
         if selectedIndex == nil { selection = drafts.first?.id }
         provider.removeAllItems()
         for draft in drafts {
-            provider.addChoice(draft.name.isEmpty ? "未命名服务商" : draft.name, value: draft.id)
+            if draft.name.isEmpty {
+                provider.addLocalizedItem("未命名服务商").representedObject = draft.id
+            } else {
+                provider.addChoice(draft.name, value: draft.id)
+            }
         }
         if let selectedIndex { provider.selectItem(at: selectedIndex) }
-        else { provider.addItem(withTitle: "暂无服务商") }
+        else { provider.addLocalizedItem("暂无服务商") }
         let selected = selectedIndex.map { drafts[$0] }
         name.stringValue = selected?.name ?? ""
         base.stringValue = selected?.baseURL ?? ""
         key.stringValue = selected?.key ?? ""
         let preset = try? selected?.preset
-        model.stringValue = preset.map { "模型  \($0.name)" } ?? ""
+        model.setText(preset.map { "模型  \($0.name)" } ?? "")
         model.toolTip = preset?.id
-        thinking.stringValue = preset.map { "思考  \($0.thinking.title)" } ?? ""
+        thinking.setText(preset.map { "思考  \($0.thinking.titleText)" } ?? "")
         policy.isHidden = selected?.kind != .tokenPlan
         refreshControls()
     }

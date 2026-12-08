@@ -58,12 +58,17 @@ final class HotKey {
     }
 
     static func displayName(_ name: String, spoken: Bool = false) -> String {
+        displayText(name, spoken: spoken).string
+    }
+
+    static func displayText(_ name: String, spoken: Bool = false) -> InterfaceText {
         if let side = CommandGesture.Side(rawValue: name) { return side.label }
         let parts = name.split(separator: "+")
         guard let key = parts.last, let code = keyCodes[String(key)] else { return "未设置" }
         let held = modifiers.filter { parts.dropLast().contains(Substring($0.name)) }
-        let letter = key == "space" ? "空格" : (keyLabel(UInt16(code)) ?? key.uppercased())
-        return (held.map { spoken ? $0.label : $0.symbol } + [letter]).joined(separator: spoken ? " + " : "")
+        let letter: InterfaceText = key == "space" ? "空格" : .verbatim(keyLabel(UInt16(code)) ?? key.uppercased())
+        let prefix = held.map { spoken ? $0.label : $0.symbol }.joined(separator: spoken ? " + " : "")
+        return "\(prefix)\(spoken && !prefix.isEmpty ? " + " : "")\(letter)"
     }
 
     private static func keyLabel(_ code: UInt16) -> String? {

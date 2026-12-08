@@ -3,13 +3,17 @@ import Foundation
 import os
 
 struct AudioInputError: LocalizedError {
-    let message: String
-    let noSpeech: Bool
+    enum Reason { case failure, microphone, accessibility, noSpeech }
+
+    let text: InterfaceText
+    let reason: Reason
+    var message: String { text.string }
+    var noSpeech: Bool { reason == .noSpeech }
     var errorDescription: String? { message }
 
-    init(_ message: String, noSpeech: Bool = false) {
-        self.message = message
-        self.noSpeech = noSpeech
+    init(_ text: InterfaceText, reason: Reason = .failure) {
+        self.text = text
+        self.reason = reason
     }
 }
 

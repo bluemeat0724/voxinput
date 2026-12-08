@@ -4,7 +4,7 @@ extension InsertionSafety {
     @MainActor
     static func selfCheck() async throws {
         func expect<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
 
         try expect(utf16Length("你好"), 2, "CJK UTF-16 length was incorrect.")
@@ -64,7 +64,7 @@ extension InsertionSafety {
     @MainActor
     static func selfCheckDirectedPaste() async throws {
         func expect<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
         var time = 0.0
         let now = { time }
@@ -131,7 +131,7 @@ extension InsertionSafety {
     @MainActor
     private static func checkReplacementSequence() async throws {
         func expect<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
 
         // Mock field: these cases do not exercise a live accessibility client.
@@ -299,7 +299,7 @@ extension InsertionSafety {
     @MainActor
     private static func checkAxNoOpPasteFallback() async throws {
         func expect<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
         var time = 0.0
         let now = { time }

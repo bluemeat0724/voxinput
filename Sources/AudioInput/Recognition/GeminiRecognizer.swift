@@ -61,7 +61,7 @@ struct GeminiRecognizer {
                 invalidResponseMessage: "Gemini ASR 返回了无效的响应。"
             ) { http in
                 guard (200..<300).contains(http.statusCode) else {
-                    let hint = switch http.statusCode {
+                    let hint: InterfaceText = switch http.statusCode {
                     case 400, 404: "请检查音频格式和模型 ID。"
                     case 401, 403: "请检查 API Key 和模型访问权限。"
                     case 429: "请检查用量配额或稍后重试。"
@@ -83,7 +83,7 @@ struct GeminiRecognizer {
         let text = steps.filter { $0.type == "model_output" }
             .flatMap { $0.content ?? [] }.filter { $0.type == "text" }.compactMap(\.text).joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw AudioInputError("未识别到语音。", noSpeech: true) }
+        guard !text.isEmpty else { throw AudioInputError("未识别到语音。", reason: .noSpeech) }
         return text
     }
 }

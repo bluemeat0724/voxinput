@@ -5,14 +5,14 @@ import Security
 
 enum InstallCapability: Equatable, Sendable {
     case automatic(targetApp: URL)
-    case manualDMG(reason: String)
+    case manualDMG(reason: InterfaceText)
 
     var supportsAutomaticInstall: Bool {
         if case .automatic = self { return true }
         return false
     }
 
-    var manualReason: String? {
+    var manualReason: InterfaceText? {
         if case .manualDMG(let reason) = self { return reason }
         return nil
     }
@@ -89,7 +89,7 @@ enum AppInstaller {
 
         let bundleID = plist["CFBundleIdentifier"] as? String
         guard bundleID == AppUpdateClient.productionBundleIdentifier else {
-            throw AudioInputError("新版应用的 Bundle ID 不匹配（\(bundleID ?? "未知")），已中止安装。")
+            throw AudioInputError("新版应用的 Bundle ID 不匹配（\(bundleID.map(InterfaceText.verbatim) ?? "未知")），已中止安装。")
         }
 
         let executableName = plist["CFBundleExecutable"] as? String

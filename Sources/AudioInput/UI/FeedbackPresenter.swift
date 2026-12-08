@@ -24,6 +24,8 @@ final class FeedbackPresenter {
 
     var current: FeedbackSnapshot { snapshot }
 
+    func refreshLanguage() { overlay.refreshLanguage(snapshot) }
+
     @discardableResult
     func beginSession() -> UInt64 {
         dismissTask?.cancel()

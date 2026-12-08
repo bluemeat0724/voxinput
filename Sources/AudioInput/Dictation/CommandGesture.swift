@@ -6,7 +6,7 @@ struct CommandGesture {
         case left = "left-command"
         case right = "right-command"
 
-        var label: String { self == .left ? "左 Command" : "右 Command" }
+        var label: InterfaceText { self == .left ? "左 Command" : "右 Command" }
         var keyCode: UInt16 { UInt16(self == .left ? kVK_Command : kVK_RightCommand) }
         // NX_DEVICELCMDKEYMASK and NX_DEVICERCMDKEYMASK in IOLLEvent.h.
         private var mask: UInt { self == .left ? 0x08 : 0x10 }

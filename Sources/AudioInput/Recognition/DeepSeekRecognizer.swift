@@ -46,7 +46,7 @@ struct DeepSeekRecognizer {
                 invalidResponseMessage: "DeepSeek ASR 返回了无效的响应。"
             ) { http in
                 guard (200..<300).contains(http.statusCode) else {
-                    let hint = switch http.statusCode {
+                    let hint: InterfaceText = switch http.statusCode {
                     case 400: "服务未接受音频格式。"
                     case 401, 403: "请检查 API Key 和服务权限。"
                     case 402: "请检查账户余额。"
@@ -68,7 +68,7 @@ struct DeepSeekRecognizer {
             throw AudioInputError("DeepSeek ASR 响应缺少转写文本。")
         }
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AudioInputError("未识别到语音。", noSpeech: true)
+            throw AudioInputError("未识别到语音。", reason: .noSpeech)
         }
         return result.text
     }

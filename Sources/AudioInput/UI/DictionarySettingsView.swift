@@ -9,23 +9,23 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
 
     private let table = NSTableView()
     private let list = NSScrollView()
-    private let add = NSButton(title: "添加词条…", target: nil, action: nil)
-    private let edit = NSButton(title: "编辑词条…", target: nil, action: nil)
-    private let remove = NSButton(title: "删除词条…", target: nil, action: nil)
+    private let add = NSButton(localizedTitle: "添加词条…", target: nil, action: nil)
+    private let edit = NSButton(localizedTitle: "编辑词条…", target: nil, action: nil)
+    private let remove = NSButton(localizedTitle: "删除词条…", target: nil, action: nil)
     private let message = NSTextField(wrappingLabelWithString: "")
-    private let sheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 296),
+    private let sheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 326),
                                 styleMask: [.titled], backing: .buffered, defer: true)
     private let editorTitle = NSTextField(labelWithString: "")
     private let standard = NSTextField()
     private let misrecognitions = NSTextView()
-    private let save = NSButton(title: "保存词条", target: nil, action: nil)
+    private let save = NSButton(localizedTitle: "保存词条", target: nil, action: nil)
     private let editMessage = NSTextField(wrappingLabelWithString: "")
     private let onSave: ([DictionaryEntry]) throws -> [DictionaryEntry]
     private var entries: [DictionaryEntry] = []
     private var original: DictionaryEntry?
-    private var deletionError: String?
+    private var deletionError: InterfaceText?
     private var editable = true
-    private(set) var loadError: String?
+    private(set) var loadError: InterfaceText?
     var hasSavedEntries: Bool { !entries.isEmpty }
     private var canEdit: Bool { editable && loadError == nil }
     private var selectedEntry: DictionaryEntry? {
@@ -44,11 +44,11 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         spacing = 12
 
         let terms = NSTableColumn(identifier: Self.standardColumnID)
-        terms.title = "标准写法"
+        InterfaceCopy.set(terms, "title", "标准写法") { $0.title = $1 }
         terms.width = 160
         terms.resizingMask = []
         let aliases = NSTableColumn(identifier: Self.aliasesColumnID)
-        aliases.title = "误识词"
+        InterfaceCopy.set(aliases, "title", "误识词") { $0.title = $1 }
         table.addTableColumn(terms)
         table.addTableColumn(aliases)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
@@ -59,7 +59,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         table.delegate = self
         table.target = self
         table.doubleAction = #selector(editEntry(_:))
-        table.setAccessibilityLabel("词条列表")
+        table.setLocalizedAccessibilityLabel("词条列表")
         list.documentView = table
         list.borderType = .bezelBorder
         list.hasVerticalScroller = true
@@ -86,7 +86,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         standard.cell?.isScrollable = true
         standard.isAutomaticTextCompletionEnabled = false
         standard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        standard.setAccessibilityLabel("标准写法")
+        standard.setLocalizedAccessibilityLabel("标准写法")
         let aliasScroll = NSScrollView()
         aliasScroll.documentView = misrecognitions
         aliasScroll.borderType = .bezelBorder
@@ -102,17 +102,17 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         misrecognitions.isAutomaticDashSubstitutionEnabled = false
         misrecognitions.isAutomaticQuoteSubstitutionEnabled = false
         misrecognitions.isAutomaticSpellingCorrectionEnabled = false
-        misrecognitions.setAccessibilityLabel("误识词，每行一个，可留空")
+        misrecognitions.setLocalizedAccessibilityLabel("误识词，每行一个，可留空")
         editorTitle.font = .systemFont(ofSize: 16, weight: .semibold)
         editMessage.textColor = .secondaryLabelColor
-        let editor = NSStackView(views: [editorTitle, NSTextField(labelWithString: "标准写法"), standard,
-                                         NSTextField(labelWithString: "误识词（每行一个，可留空）"), aliasScroll, editMessage])
+        let editor = NSStackView(views: [editorTitle, NSTextField(localizedLabel: "标准写法"), standard,
+                                         NSTextField(localizedLabel: "误识词（每行一个，可留空）"), aliasScroll, editMessage])
         editor.orientation = .vertical
         editor.alignment = .leading
         editor.spacing = 6
         editor.setCustomSpacing(12, after: editorTitle)
         editor.setCustomSpacing(12, after: standard)
-        let cancel = NSButton(title: "取消", target: self, action: #selector(cancelEditing))
+        let cancel = NSButton(localizedTitle: "取消", target: self, action: #selector(cancelEditing))
         cancel.keyEquivalent = "\u{1b}"
         cancel.keyEquivalentModifierMask = []
         save.keyEquivalent = "\r"
@@ -149,9 +149,9 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
 
     required init(coder: NSCoder) { fatalError("DictionarySettingsView is initialized in code.") }
 
-    func update(entries: [DictionaryEntry], loadError: String?, editable: Bool) {
+    func update(entries: [DictionaryEntry], loadError: InterfaceText?, editable: Bool) {
         self.editable = editable
-        if self.loadError != loadError { editMessage.stringValue = loadError ?? "" }
+        if self.loadError != loadError { editMessage.setText(loadError ?? "") }
         if self.entries != entries || self.loadError != loadError { deletionError = nil }
         self.loadError = loadError
         if self.entries != entries {
@@ -174,6 +174,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
             ? entry.standard : entry.misrecognitions.joined(separator: "、")
         if let cell = tableView.makeView(withIdentifier: Self.cellID, owner: self) as? NSTableCellView {
             cell.textField?.stringValue = text
+            cell.toolTip = text
             return cell
         }
         let label = NSTextField(labelWithString: text)
@@ -183,6 +184,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         label.translatesAutoresizingMaskIntoConstraints = false
         let cell = NSTableCellView()
         cell.identifier = Self.cellID
+        cell.toolTip = text
         cell.addSubview(label)
         cell.textField = label
         NSLayoutConstraint.activate([
@@ -196,7 +198,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
     func tableViewSelectionDidChange(_ notification: Notification) { refreshControls() }
 
     func controlTextDidChange(_ notification: Notification) {
-        editMessage.stringValue = ""
+        editMessage.setText("")
         refreshEditor()
     }
 
@@ -223,9 +225,10 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         original = entry
         standard.stringValue = entry?.standard ?? ""
         misrecognitions.string = entry?.misrecognitions.joined(separator: "\n") ?? ""
-        editMessage.stringValue = ""
-        sheet.title = entry == nil ? "添加词条" : "编辑词条"
-        editorTitle.stringValue = sheet.title
+        editMessage.setText("")
+        let title: InterfaceText = entry == nil ? "添加词条" : "编辑词条"
+        InterfaceCopy.set(sheet, "title", title) { $0.title = $1 }
+        editorTitle.setText(title)
         refreshEditor()
         window.beginSheet(sheet)
         sheet.makeFirstResponder(standard)
@@ -248,7 +251,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         let row: Int
         if let original {
             guard let index = entries.firstIndex(of: original) else {
-                editMessage.stringValue = "这条词条已变更。请取消后重新打开。"
+                editMessage.setText("这条词条已变更。请取消后重新打开。")
                 refreshEditor()
                 return
             }
@@ -263,7 +266,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
             try commit(updated, selecting: row)
             cancelEditing()
         } catch {
-            editMessage.stringValue = error.localizedDescription
+            editMessage.setText(InterfaceText(error: error))
             refreshEditor()
         }
     }
@@ -271,13 +274,13 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
     @objc private func removeEntry() {
         guard canEdit, let window, window.sheets.isEmpty, let entry = selectedEntry else { return }
         let alert = NSAlert()
-        alert.messageText = "删除词条？"
+        alert.messageText = localized("删除词条？")
         let term = entry.standard.prefix(48)
-        alert.informativeText = "「\(term)\(term.endIndex == entry.standard.endIndex ? "" : "…")」将从词典中移除。"
-        let cancel = alert.addButton(withTitle: "取消")
+        alert.informativeText = localized("「\(term)\(term.endIndex == entry.standard.endIndex ? "" : "…")」将从词典中移除。")
+        let cancel = alert.addButton(withTitle: localized("取消"))
         cancel.keyEquivalent = "\u{1b}"
         cancel.keyEquivalentModifierMask = []
-        alert.addButton(withTitle: "删除").hasDestructiveAction = true
+        alert.addButton(withTitle: localized("删除")).hasDestructiveAction = true
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertSecondButtonReturn else { return }
             do {
@@ -291,7 +294,7 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
                 updated.remove(at: row)
                 try self.commit(updated, selecting: row)
             } catch {
-                self.deletionError = error.localizedDescription
+                self.deletionError = InterfaceText(error: error)
                 self.refreshControls()
             }
         }
@@ -322,8 +325,8 @@ final class DictionarySettingsView: NSStackView, NSTableViewDataSource, NSTableV
         edit.isEnabled = canEdit && hasSelection
         remove.isEnabled = edit.isEnabled
         list.isHidden = entries.isEmpty
-        message.stringValue = loadError ?? deletionError
-            ?? (entries.isEmpty ? "还没有词条。可以添加常被听错的人名或术语。" : "")
+        message.setText(loadError ?? deletionError
+            ?? (entries.isEmpty ? "还没有词条。可以添加常被听错的人名或术语。" : ""))
         message.isHidden = message.stringValue.isEmpty
         refreshEditor()
     }

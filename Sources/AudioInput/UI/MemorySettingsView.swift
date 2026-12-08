@@ -3,14 +3,14 @@ import AppKit
 @MainActor
 final class MemorySettingsView: NSStackView, NSTextViewDelegate {
     private let editor = NSTextView()
-    private let save = NSButton(title: "保存更改", target: nil, action: nil)
+    private let save = NSButton(localizedTitle: "保存更改", target: nil, action: nil)
     private let capacity = NSTextField(labelWithString: "")
     private let message = NSTextField(wrappingLabelWithString: "")
     private let onSave: (String) throws -> String
     private var saved = ""
     private var draft = ""
     private var editable = true
-    private(set) var loadError: String?
+    private(set) var loadError: InterfaceText?
     var hasSavedContent: Bool { CorrectionMemory.hasContent(saved) }
 
     init(onSave: @escaping (String) throws -> String) {
@@ -20,7 +20,7 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
         alignment = .leading
         spacing = 12
 
-        let hint = NSTextField(wrappingLabelWithString: "项目背景、缩写和写法偏好。留空保存可清空，启用后随转写发送。")
+        let hint = NSTextField(localizedWrappingLabel: "项目背景、缩写和写法偏好。留空保存可清空，启用后随转写发送。")
         hint.textColor = .secondaryLabelColor
         let scroll = NSScrollView()
         scroll.documentView = editor
@@ -37,12 +37,12 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
         editor.isAutomaticDashSubstitutionEnabled = false
         editor.isAutomaticQuoteSubstitutionEnabled = false
         editor.isAutomaticSpellingCorrectionEnabled = false
-        editor.setAccessibilityLabel("Memory 内容")
-        editor.setAccessibilityHelp("保存后，大模型纠错会使用这份项目背景和写法偏好。")
+        editor.setLocalizedAccessibilityLabel("Memory 内容")
+        editor.setLocalizedAccessibilityHelp("保存后，大模型纠错会使用这份项目背景和写法偏好。")
         save.target = self
         save.action = #selector(saveContent)
         capacity.textColor = .secondaryLabelColor
-        capacity.setAccessibilityLabel("Memory 剩余容量")
+        capacity.setLocalizedAccessibilityLabel("Memory 剩余容量")
         message.textColor = .secondaryLabelColor
         message.isSelectable = true
         for view in [hint, scroll, capacity, save, message] { addArrangedSubview(view) }
@@ -58,7 +58,7 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
 
     required init(coder: NSCoder) { fatalError("MemorySettingsView is initialized in code.") }
 
-    func update(content: String, loadError: String?, editable: Bool) {
+    func update(content: String, loadError: InterfaceText?, editable: Bool) {
         self.editable = editable
         if saved != content || self.loadError != loadError {
             saved = content
@@ -72,7 +72,7 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
     func resetDrafts() {
         draft = saved
         editor.string = saved
-        message.stringValue = loadError ?? ""
+        message.setText(loadError ?? "")
         refreshControls()
     }
 
@@ -80,7 +80,7 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
 
     func textDidChange(_ notification: Notification) {
         draft = editor.string
-        if loadError == nil { message.stringValue = "" }
+        if loadError == nil { message.setText("") }
         refreshControls()
     }
 
@@ -100,9 +100,9 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
             saved = try onSave(draft)
             draft = saved
             editor.string = saved
-            message.stringValue = "已保存。"
+            message.setText("已保存。")
         } catch {
-            message.stringValue = error.localizedDescription
+            message.setText(InterfaceText(error: error))
         }
         refreshControls()
     }
@@ -110,9 +110,9 @@ final class MemorySettingsView: NSStackView, NSTextViewDelegate {
     private func refreshControls() {
         let used = draft.utf8.count
         let remaining = CorrectionMemory.limit - used
-        capacity.stringValue = remaining >= 0
+        capacity.setText(remaining >= 0
             ? "剩余 \(remaining) / \(CorrectionMemory.limit) 字节"
-            : "超过 \(-remaining) 字节"
+            : "超过 \(-remaining) 字节")
         capacity.textColor = remaining >= 0 ? .secondaryLabelColor : .systemRed
         let canEdit = editable && loadError == nil
         editor.isEditable = canEdit

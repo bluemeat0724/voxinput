@@ -6,9 +6,10 @@ struct DictionaryEntry: Codable, Equatable {
 
     struct ValidationError: LocalizedError {
         let row: Int
-        let message: String
+        let message: InterfaceText
 
-        var errorDescription: String? { "第 \(row + 1) 条\(message)" }
+        var text: InterfaceText { "第 \(row + 1) 条\(message)" }
+        var errorDescription: String? { text.string }
     }
 
     private static let file = Configuration.profileDirectory.appendingPathComponent("correction-dictionary.json")

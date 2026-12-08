@@ -27,6 +27,7 @@ bin_dir="$(swift build -c release --manifest-cache local --show-bin-path)" &&
 
 ```sh
 VoxInput --self-check
+VoxInput --settings-ui-check
 VoxInput --dictionary-ui-check
 VoxInput --transcribe WAV [MODEL_DIRECTORY]
 VoxInput --transcribe-batch WAV...
@@ -60,6 +61,7 @@ AUDIO_INPUT_LOCAL_MODEL=qwen3-asr-0.6b-int8 \
 | 检查 | 何时运行 |
 | --- | --- |
 | `VoxInput --self-check` | 验证听写、取消、识别请求夹具、增强、写回和反馈逻辑。无需录音权限或云端凭证。从 `.app` 内运行时也检查 App 图标和菜单栏图标资源。 |
+| `VoxInput --settings-ui-check` | 在 AppKit 会话里验证中英文设置页在最小窗口下的布局，以及长悬浮提示的换行。 |
 | `VoxInput --dictionary-ui-check` | 修改词典界面后，在 AppKit 会话里验证键盘焦点、取消、保存和冲突提示。检查使用临时词典。 |
 | `sh scripts/codex-context-probe/run.sh --self-check` | 修改 Codex 探针后，用当前分支构建的开发版检查会话链接解析和历史分页。自检使用夹具。入口仅在定义 `VOXINPUT_DEV` 的开发版中启用。 |
 

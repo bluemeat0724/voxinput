@@ -145,12 +145,12 @@ enum StatusOverlayLayout {
     }
 
     private static func expect(_ actual: CGFloat, _ expected: CGFloat, _ message: String) throws {
-        guard abs(actual - expected) < 0.001 else { throw AudioInputError(message) }
+        guard abs(actual - expected) < 0.001 else { throw AudioInputError(.verbatim(message)) }
     }
 
     private static func expectProgress(_ expected: Bool, _ kind: FeedbackKind, reduceMotion: Bool, _ message: String) throws {
         guard showsIndeterminateProgress(kind, reduceMotion: reduceMotion) == expected else {
-            throw AudioInputError(message)
+            throw AudioInputError(.verbatim(message))
         }
     }
 }
@@ -165,7 +165,7 @@ final class StatusOverlay: NSObject {
     private let reduceTransparency: () -> Bool
     private let reduceMotion: () -> Bool
     private var panel: StatusOverlayPanel?
-    private let titleLabel = NSTextField(labelWithString: "")
+    private let titleLabel = NSTextField(wrappingLabelWithString: "")
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
     private let durationLabel = NSTextField(labelWithString: "")
     private let icon = NSImageView()
@@ -173,6 +173,7 @@ final class StatusOverlay: NSObject {
     private let stack = NSStackView()
     private let header = NSStackView()
     private let effect = NSVisualEffectView()
+    private var cardWidth: NSLayoutConstraint?
     private var chrome: OverlayChromeView?
     private var currentKind: FeedbackKind = .hidden
     private var observingScreens = false
@@ -219,6 +220,12 @@ final class StatusOverlay: NSObject {
         panel?.orderOut(nil)
     }
 
+    func refreshLanguage(_ snapshot: FeedbackSnapshot) {
+        guard let panel, panel.isVisible else { return }
+        apply(snapshot)
+        reposition(preferred: panel.screen)
+    }
+
     func updateElapsed(_ text: String?, accessibilityLabel: String, on screen: NSScreen?) {
         durationLabel.stringValue = text ?? ""
         durationLabel.isHidden = text == nil || text?.isEmpty == true
@@ -260,10 +267,20 @@ final class StatusOverlay: NSObject {
     }
 
     private func reposition(preferred: NSScreen?) {
-        guard let panel else { return }
-        let size = panel.contentView?.fittingSize ?? StatusOverlayLayout.capsuleSize
+        guard let panel, let chrome, let cardWidth else { return }
         let preferredScreen = preferred ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
         let visible = preferredScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        let insets = stack.edgeInsets.left + stack.edgeInsets.right
+        let accessories = header.arrangedSubviews.filter { $0 !== titleLabel && !$0.isHidden }
+        let headerPadding = insets + accessories.reduce(0) { $0 + $1.fittingSize.width + header.spacing }
+        let titleWidth = ceil(titleLabel.attributedStringValue.size().width)
+        let desiredWidth = detailLabel.isHidden ? max(240, titleWidth + headerPadding + 4) : StatusOverlayLayout.cardWidth
+        let proposedSize = NSSize(width: min(desiredWidth, StatusOverlayLayout.cardWidth), height: 0)
+        let width = StatusOverlayLayout.limitedSize(proposedSize, in: visible).width
+        cardWidth.constant = width
+        titleLabel.preferredMaxLayoutWidth = max(1, width - headerPadding)
+        detailLabel.preferredMaxLayoutWidth = max(1, width - insets)
+        let size = chrome.fittingSize
         panel.setFrame(StatusOverlayLayout.frame(for: size, in: visible, relativeCenter: storedRelativeCenter()), display: true)
     }
 
@@ -335,12 +352,10 @@ final class StatusOverlay: NSObject {
         icon.setContentHuggingPriority(.required, for: .horizontal)
         configureLabel(titleLabel)
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         configureLabel(detailLabel)
         detailLabel.font = .systemFont(ofSize: 11)
         detailLabel.textColor = .secondaryLabelColor
-        detailLabel.maximumNumberOfLines = 3
         configureLabel(durationLabel)
         durationLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         durationLabel.textColor = .secondaryLabelColor
@@ -350,7 +365,7 @@ final class StatusOverlay: NSObject {
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
         spinner.setContentHuggingPriority(.required, for: .horizontal)
-        spinner.setAccessibilityLabel("正在处理")
+        spinner.setLocalizedAccessibilityLabel("正在处理")
 
         header.orientation = .horizontal
         header.alignment = .centerY
@@ -359,7 +374,6 @@ final class StatusOverlay: NSObject {
         header.addArrangedSubview(titleLabel)
         header.addArrangedSubview(durationLabel)
         header.addArrangedSubview(spinner)
-        header.addArrangedSubview(NSView())
 
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -373,6 +387,8 @@ final class StatusOverlay: NSObject {
         chrome.addSubview(effect)
         chrome.addSubview(stack)
         panel.contentView = chrome
+        let cardWidth = chrome.widthAnchor.constraint(equalToConstant: 240)
+        self.cardWidth = cardWidth
         NSLayoutConstraint.activate([
             effect.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
             effect.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
@@ -384,11 +400,10 @@ final class StatusOverlay: NSObject {
             stack.bottomAnchor.constraint(equalTo: chrome.bottomAnchor),
             header.widthAnchor.constraint(equalTo: stack.widthAnchor,
                                           constant: -(stack.edgeInsets.left + stack.edgeInsets.right)),
-            titleLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
-            chrome.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            chrome.widthAnchor.constraint(lessThanOrEqualToConstant: StatusOverlayLayout.cardWidth),
+            detailLabel.widthAnchor.constraint(equalTo: header.widthAnchor),
+            cardWidth,
         ])
-        chrome.setAccessibilityHelp("可拖动到不遮挡输入位置的地方。")
+        chrome.setLocalizedAccessibilityHelp("可拖动到不遮挡输入位置的地方。")
         if !observingScreens {
             NotificationCenter.default.addObserver(
                 self,
@@ -467,6 +482,21 @@ final class StatusOverlay: NSObject {
         center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         guard abs(overlay.effect.alphaValue - StatusOverlayLayout.backgroundAlpha) < 0.001 else {
             throw AudioInputError("Hidden overlay should ignore accessibility display option notifications.")
+        }
+    }
+
+    static func textLayoutSelfCheck() throws {
+        let overlay = StatusOverlay(preferences: .standard, reduceMotion: { true })
+        let panel = overlay.installedPanel()
+        InterfaceLanguage.$override.withValue(.english) {
+            overlay.apply(FeedbackSnapshot(generation: 1, kind: .rewriting(
+                templateName: "A long English template name that needs two lines in the feedback overlay"
+            )))
+            overlay.reposition(preferred: nil)
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
+        guard overlay.titleLabel.bounds.height >= NSFont.systemFontSize * 2 else {
+            throw AudioInputError("A long English feedback title must wrap without truncation.")
         }
     }
 }

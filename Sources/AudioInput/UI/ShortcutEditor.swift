@@ -6,7 +6,7 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
     private let current = NSTextField(labelWithString: "")
     private let candidate = NSTextField(labelWithString: "")
     private let hint = NSTextField(wrappingLabelWithString: "")
-    private let saveButton = NSButton(title: "保存", target: nil, action: nil)
+    private let saveButton = NSButton(localizedTitle: "保存", target: nil, action: nil)
     private let defaultShortcut: String
     private let save: (String) throws -> Void
     private var monitor: Any?
@@ -14,14 +14,14 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
     private var pending: String?
     private var commandGesture = CommandGesture()
 
-    init(title: String = "修改听写快捷键", defaultShortcut: String = Configuration.defaultHotKey,
+    init(title: InterfaceText = "修改听写快捷键", defaultShortcut: String = Configuration.defaultHotKey,
          save: @escaping (String) throws -> Void) {
         self.defaultShortcut = defaultShortcut
         self.save = save
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 174),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 210),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
-        window.title = title
+        InterfaceCopy.set(window, "title", title) { $0.title = $1 }
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -29,9 +29,9 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
         current.textColor = .secondaryLabelColor
         candidate.font = .systemFont(ofSize: 18, weight: .semibold)
         hint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        hint.maximumNumberOfLines = 3
-        let reset = NSButton(title: "恢复默认", target: self, action: #selector(restoreDefault))
-        let cancel = NSButton(title: "取消", target: self, action: #selector(cancelEditing))
+        hint.preferredMaxLayoutWidth = 350
+        let reset = NSButton(localizedTitle: "恢复默认", target: self, action: #selector(restoreDefault))
+        let cancel = NSButton(localizedTitle: "取消", target: self, action: #selector(cancelEditing))
         cancel.keyEquivalent = "\u{1b}"
         saveButton.target = self
         saveButton.action = #selector(saveShortcut)
@@ -64,8 +64,8 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
     func open(current name: String) {
         if window?.isVisible != true {
             activeShortcut = name
-            current.stringValue = "当前：\(HotKey.displayName(name))"
-            current.setAccessibilityLabel("当前快捷键：\(HotKey.displayName(name, spoken: true))")
+            current.setText("当前：\(HotKey.displayText(name))")
+            current.setLocalizedAccessibilityLabel("当前快捷键：\(HotKey.displayText(name, spoken: true))")
             preview(nil)
         }
         showWindow(nil)
@@ -128,7 +128,7 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
             try save(pending)
             close()
         } catch {
-            hint.stringValue = error.localizedDescription
+            hint.setText(InterfaceText(error: error))
             hint.textColor = .labelColor
             NSAccessibility.post(element: hint, notification: .valueChanged)
         }
@@ -136,16 +136,16 @@ final class ShortcutEditor: NSWindowController, NSWindowDelegate {
 
     private func preview(_ name: String?, invalidKey: Bool = false) {
         pending = name
-        candidate.stringValue = name.map { HotKey.displayName($0) } ?? "按下新的组合键"
-        candidate.setAccessibilityLabel(name.map { "新快捷键：\(HotKey.displayName($0, spoken: true))" }
+        candidate.setText(name.map { HotKey.displayText($0) } ?? "按下新的组合键")
+        candidate.setLocalizedAccessibilityLabel(name.map { "新快捷键：\(HotKey.displayText($0, spoken: true))" }
                                         ?? "按下新的组合键")
         saveButton.isEnabled = name != nil && name != activeShortcut
         hint.textColor = .secondaryLabelColor
         switch name {
-        case .some(activeShortcut): hint.stringValue = "这组快捷键已在使用。"
-        case .some: hint.stringValue = "按回车保存，或按 Esc 取消。"
-        case nil where invalidKey: hint.stringValue = "请单按左或右 Command，或用修饰键搭配字母、数字或空格。"
-        case nil: hint.stringValue = "单按并松开左或右 Command，或按下一个组合键。"
+        case .some(activeShortcut): hint.setText("这组快捷键已在使用。")
+        case .some: hint.setText("按回车保存，或按 Esc 取消。")
+        case nil where invalidKey: hint.setText("请单按左或右 Command，或用修饰键搭配字母、数字或空格。")
+        case nil: hint.setText("单按并松开左或右 Command，或按下一个组合键。")
         }
         NSAccessibility.post(element: candidate, notification: .valueChanged)
     }

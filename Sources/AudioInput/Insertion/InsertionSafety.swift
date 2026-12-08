@@ -52,9 +52,10 @@ enum ReplacementFailure: Equatable {
     case unverified
 
     var logCode: String { diagnostic.code }
-    var message: String { diagnostic.message }
+    var message: String { messageText.string }
+    var messageText: InterfaceText { diagnostic.message }
 
-    private var diagnostic: (code: String, message: String) {
+    private var diagnostic: (code: String, message: InterfaceText) {
         switch self {
         case .notSafe: ("not-safe", "无法安全定位原文")
         case .originalClipboardOnly: ("original-clipboard-only", "原听写仅复制到剪贴板")

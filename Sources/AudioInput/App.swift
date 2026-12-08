@@ -31,15 +31,15 @@ final class App: NSObject, NSApplicationDelegate {
     private var enhancement = EnhancementSettings()
     private var rewrite = RewriteSettings()
     private var rewriteTemplates: [RewriteTemplate] = RewriteTemplate.defaults
-    private var rewriteTemplatesError: String?
-    private var rewriteShortcutError: String?
+    private var rewriteTemplatesError: InterfaceText?
+    private var rewriteShortcutError: InterfaceText?
     private var configuredCloudSources: [Source] = []
     private var correctionProviders: [CorrectionProvider] = []
-    private var correctionProfilesError: String?
+    private var correctionProfilesError: InterfaceText?
     private var dictionaryEntries: [DictionaryEntry] = []
-    private var dictionaryError: String?
+    private var dictionaryError: InterfaceText?
     private var correctionMemory = ""
-    private var memoryError: String?
+    private var memoryError: InterfaceText?
     private var recordingForRefine: (source: Source, retainsAudio: Bool)?
     private var cloudReady = false
     private var quitAfterWriting = false
@@ -60,10 +60,23 @@ final class App: NSObject, NSApplicationDelegate {
             return
         }
         #endif
+        if arguments.count == 2, arguments[1] == "--settings-ui-check" {
+            do {
+                // Keep the AppKit window fixtures on the main thread.
+                try runSettingsUICheck()
+            } catch {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
         if arguments.count > 1 {
             Task {
                 do {
-                    try await runCommand(arguments)
+                    let isSelfCheck = ["--self-check", "--dictionary-ui-check"].contains(arguments[1])
+                    try await InterfaceLanguage.$override.withValue(isSelfCheck ? .simplifiedChinese : nil) {
+                        try await runCommand(arguments)
+                    }
                     exit(EXIT_SUCCESS)
                 } catch {
                     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
@@ -85,17 +98,17 @@ final class App: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         menu.addItem(appItem)
         let appMenu = NSMenu(title: "VoxInput")
-        appMenu.addItem(withTitle: "退出 VoxInput", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: localized("退出 VoxInput"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
         menu.addItem(editItem)
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let editMenu = NSMenu(title: localized("编辑"))
+        editMenu.addItem(withTitle: localized("剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: localized("复制"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: localized("粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: localized("全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         return menu
     }
@@ -213,16 +226,16 @@ final class App: NSObject, NSApplicationDelegate {
                 self.log.info("Insert: outcome=\(Self.insertLog(outcome), privacy: .public)")
             }
             do { try shortcut.setShortcut(preferences.string(forKey: "hotKey") ?? Configuration.defaultHotKey) }
-            catch { reportError(error.localizedDescription) }
+            catch { reportError(error) }
             applyRewriteShortcut(requestPermission: false)
             if source != .local {
                 do {
                     if let profile = try CloudProfile.load(source) {
                         applySource(source, cloud: try profile.recognizer(for: source))
                     } else {
-                        reportError("请在设置的「模型服务」中配置\(source.title)。")
+                        reportError(AudioInputError("请在设置的「模型服务」中配置\(source.titleText)。"))
                     }
-                } catch { reportError(error.localizedDescription) }
+                } catch { reportError(error) }
             }
             if source == .local { prepareLocalModel() }
             refreshMenu()
@@ -347,7 +360,7 @@ final class App: NSObject, NSApplicationDelegate {
             correctionProfilesError = nil
         } catch {
             correctionProviders = []
-            correctionProfilesError = error.localizedDescription
+            correctionProfilesError = InterfaceText(error: error)
         }
     }
 
@@ -357,7 +370,7 @@ final class App: NSObject, NSApplicationDelegate {
             dictionaryError = nil
         } catch {
             dictionaryEntries = []
-            dictionaryError = error.localizedDescription
+            dictionaryError = InterfaceText(error: error)
         }
     }
 
@@ -367,7 +380,7 @@ final class App: NSObject, NSApplicationDelegate {
             memoryError = nil
         } catch {
             correctionMemory = ""
-            memoryError = error.localizedDescription
+            memoryError = InterfaceText(error: error)
         }
     }
 
@@ -377,7 +390,7 @@ final class App: NSObject, NSApplicationDelegate {
             rewriteTemplatesError = nil
         } catch {
             rewriteTemplates = []
-            rewriteTemplatesError = error.localizedDescription
+            rewriteTemplatesError = InterfaceText(error: error)
         }
     }
 
@@ -393,7 +406,7 @@ final class App: NSObject, NSApplicationDelegate {
             rewriteShortcutError = nil
         } catch {
             try? shortcut.setRewriteShortcut(nil)
-            rewriteShortcutError = error.localizedDescription
+            rewriteShortcutError = InterfaceText(error: error)
             log.notice("Rewrite shortcut unavailable: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -425,6 +438,12 @@ final class App: NSObject, NSApplicationDelegate {
                 else { self.refreshMenu() }
             }, onEditShortcut: { [weak self] in
                 self?.statusMenu?.editShortcut()
+            }, onLanguageChange: { [weak self] in
+                NSApp.mainMenu = Self.makeMainMenu()
+                InterfaceCopy.refresh()
+                self?.settings?.refreshLanguage()
+                self?.feedback.refreshLanguage()
+                self?.refreshMenu()
             }, onModeChange: { [weak self] mode in
                 self?.cancelSecondPress()
                 self?.mode = mode
@@ -558,28 +577,16 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func reportError(_ message: String, refining: Bool = false, rewriting: Bool = false) {
+    private func reportError(_ error: any Error, refining: Bool = false, rewriting: Bool = false) {
         let rewriting = rewriting || controller?.state == .rewriting
         let refining = !rewriting && (refining || controller?.state == .refining)
         if rewriting { log.error("Rewrite failed.") }
         else if refining { log.error("Enhancement failed.") }
-        else { log.error("\(message, privacy: .private)") }
-        let menuTitle = rewriting ? "改写失败" : (refining ? "增强失败" : "上次听写失败")
-        statusMenu?.setError(message, title: menuTitle)
-        let title: String
-        if rewriting {
-            title = "改写失败"
-        } else if refining {
-            title = "增强失败"
-        } else if message.contains("麦克风") {
-            title = "需要麦克风权限"
-        } else if message.contains("辅助功能") {
-            title = "需要辅助功能权限"
-        } else if message.contains("未识别到语音") {
-            title = "未识别到语音"
-        } else {
-            title = "识别失败"
-        }
+        else { log.error("\(error.localizedDescription, privacy: .private)") }
+        let menuTitle: InterfaceText = rewriting ? "改写失败" : (refining ? "增强失败" : "上次听写失败")
+        statusMenu?.setError(InterfaceText(error: error), title: menuTitle)
+        let reason = (error as? AudioInputError)?.reason ?? .failure
+        let title = rewriting || refining ? menuTitle : FeedbackState.errorTitle(for: reason)
         feedback.present(.notice(title: title, detail: nil, blocking: false))
         refreshMenu()
     }
@@ -674,7 +681,7 @@ final class App: NSObject, NSApplicationDelegate {
             return
         }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            reportError("请在系统设置中允许 VoxInput 访问麦克风。")
+            reportError(AudioInputError("请在系统设置中允许 VoxInput 访问麦克风。", reason: .microphone))
             return
         }
         recordingMode = mode
@@ -696,7 +703,7 @@ final class App: NSObject, NSApplicationDelegate {
         guard let controller, controller.state == .idle else { return }
         if statusMenu?.editingShortcut == true || settings?.isEditing == true { return }
         guard let (take, lease) = refineStore.begin() else {
-            reportError("没有可增强的听写结果，或保留时间已过。", refining: true)
+            reportError(AudioInputError("没有可增强的听写结果，或保留时间已过。"), refining: true)
             return
         }
         let service = rerecognitionSource(for: take)
@@ -717,7 +724,7 @@ final class App: NSObject, NSApplicationDelegate {
         if let service, let samples = take.samples {
             asr = { [weak self] in
                 guard let self, self.refineStore.isValid(lease) else { throw CancellationError() }
-                self.feedback.present(.refining(serviceTitle: service.title), generation: session)
+                self.feedback.present(.refining(serviceTitle: service.titleText), generation: session)
                 let recognize: ([Float]) async throws -> String
                 do { recognize = try SupplementRecognition.loadRecognizer(service) }
                 catch {
@@ -742,7 +749,7 @@ final class App: NSObject, NSApplicationDelegate {
         }) { [weak self] result in
             guard let self, self.refineStore.isValid(lease) else { return }
             guard let text = result.text else {
-                self.reportError(result.failures.joined(separator: "\n"), refining: true)
+                self.reportError(AudioInputError(.lines(result.failures)), refining: true)
                 return
             }
             var write: String?
@@ -767,7 +774,7 @@ final class App: NSObject, NSApplicationDelegate {
             case .submitted: kind = .supplementSubmitted
             case .degraded(let reason):
                 kind = .supplementSkipped(reason)
-                issues.append(reason.message)
+                issues.append(reason.messageText)
                 write = write ?? "degraded reason=\(reason.logCode)"
             case .discarded:
                 if Task.isCancelled, self.announceCancel {
@@ -776,8 +783,8 @@ final class App: NSObject, NSApplicationDelegate {
                 return
             }
             if outcome != .unchanged { self.statusMenu?.setLastTranscript(text) }
-            self.statusMenu?.enhancementIssue = issues.isEmpty ? nil : issues.joined(separator: "\n")
-            self.statusMenu?.setNotice(FeedbackState.title(for: kind))
+            self.statusMenu?.enhancementIssue = issues.isEmpty ? nil : .lines(issues)
+            self.statusMenu?.setNotice(FeedbackState.titleText(for: kind))
             self.feedback.present(kind, generation: session, glow: outcome == .replaced ? .completed : nil)
             self.log.info("Enhancement: write=\(write ?? "unchanged", privacy: .public) failedStages=\(result.failures.count, privacy: .public)")
         }
@@ -834,7 +841,7 @@ final class App: NSObject, NSApplicationDelegate {
             case .failure(let failure):
                 return .captureFailed(failure)
             case .success(let snapshot):
-                self.feedback.present(.rewriting(templateName: template.name), generation: session)
+                self.feedback.present(.rewriting(templateName: template.displayName), generation: session)
                 let client = try CorrectionClient(provider: provider)
                 let output = try await client.rewrite(snapshot.credential.transcript, templatePrompt: template.prompt)
                 return .rewritten(snapshot, output)
@@ -853,14 +860,14 @@ final class App: NSObject, NSApplicationDelegate {
             case .captureFailed(let failure):
                 let blocking = failure == .accessibilityDenied
                 self.feedback.present(.notice(title: failure.title, detail: nil, blocking: blocking), generation: session)
-                self.log.info("Rewrite skipped: \(failure.title, privacy: .public)")
+                self.log.info("Rewrite skipped: \(failure.title.string, privacy: .public)")
                 return
             case .rewritten(let capturedSnapshot, let text):
                 snapshot = capturedSnapshot
                 rewritten = text
             }
             if rewritten == snapshot.credential.transcript {
-                self.statusMenu?.setNotice(FeedbackState.title(for: .rewriteUnchanged))
+                self.statusMenu?.setNotice(FeedbackState.titleText(for: .rewriteUnchanged))
                 self.feedback.present(.rewriteUnchanged, generation: session)
                 self.log.info("Rewrite: unchanged.")
                 return
@@ -875,7 +882,7 @@ final class App: NSObject, NSApplicationDelegate {
                 }
             )
             let kind: FeedbackKind
-            var issue: String?
+            var issue: InterfaceText?
             switch replacement.outcome {
             case .replaced, .replacedCursorUncollapsed, .replacedByPaste, .replacedByPasteCursorUncollapsed:
                 kind = .supplementReplaced
@@ -889,11 +896,11 @@ final class App: NSObject, NSApplicationDelegate {
                     return
                 }
                 kind = .rewriteSkipped(reason)
-                issue = reason.message
+                issue = reason.messageText
             }
             self.statusMenu?.setLastTranscript(rewritten)
             self.statusMenu?.enhancementIssue = issue
-            self.statusMenu?.setNotice(FeedbackState.title(for: kind))
+            self.statusMenu?.setNotice(FeedbackState.titleText(for: kind))
             self.feedback.present(kind, generation: session, glow: replacement.didReplace ? .completed : nil)
             self.log.info("Rewrite: selection=\(snapshot.isSelection, privacy: .public) write=\(replacement.logCode, privacy: .public)")
         }

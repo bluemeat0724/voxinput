@@ -12,7 +12,7 @@ enum SupplementRecognition {
 
     struct Result {
         let text: String?
-        let failures: [String]
+        let failures: [InterfaceText]
     }
 
     /// Leading and trailing whitespace and newlines are removed the same way as
@@ -35,13 +35,13 @@ enum SupplementRecognition {
         }
         do {
             guard let profile = try CloudProfile.load(source) else {
-                throw AudioInputError("\(source.title)尚未配置。请在「模型服务」中保存配置。")
+                throw AudioInputError("\(source.titleText)尚未配置。请在「模型服务」中保存配置。")
             }
             return try profile.recognizer(for: source)
         } catch let error as AudioInputError {
             throw error
         } catch {
-            throw AudioInputError("\(source.title)的配置无效。请在「模型服务」中重新保存。")
+            throw AudioInputError("\(source.titleText)的配置无效。请在「模型服务」中重新保存。")
         }
     }
 
@@ -52,17 +52,18 @@ enum SupplementRecognition {
         correct: (@MainActor (String) async throws -> String)?
     ) async throws -> Result {
         var candidate: String?
-        var failures: [String] = []
+        var failures: [InterfaceText] = []
         if let rerecognize {
             try Task.checkCancellation()
             do {
                 let text = preparedTranscript(try await rerecognize())
-                guard !text.isEmpty else { throw AudioInputError("未返回文字。", noSpeech: true) }
+                guard !text.isEmpty else { throw AudioInputError("未返回文字。", reason: .noSpeech) }
                 candidate = text
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                let description = (error as? AudioInputError)?.noSpeech == true ? "未返回文字。" : error.localizedDescription
+                let description: InterfaceText = (error as? AudioInputError)?.noSpeech == true
+                    ? "未返回文字。" : InterfaceText(error: error)
                 failures.append("云端重识别：\(description)")
             }
         }
@@ -75,7 +76,7 @@ enum SupplementRecognition {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                failures.append("大模型纠错：\(error.localizedDescription)")
+                failures.append("大模型纠错：\(InterfaceText(error: error))")
             }
         }
         try Task.checkCancellation()

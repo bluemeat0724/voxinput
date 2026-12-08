@@ -18,7 +18,7 @@ final class DictationController {
         didSet { stateChanged?(state) }
     }
     var stateChanged: ((State) -> Void)?
-    var reportError: ((String) -> Void)?
+    var reportError: ((any Error) -> Void)?
     var transcriptChanged: ((String) -> Void)?
     var completed: (([Float], String, InsertionOutcome) -> Void)?
     var onCancelled: (() -> Void)?
@@ -41,7 +41,7 @@ final class DictationController {
                 self.stop(emptyRecordingMessage: "音频设备切换后无法继续录音。请检查系统声音输入后重试。")
             }
         } catch {
-            reportError?(error.localizedDescription)
+            reportError?(error)
             return
         }
         state = .recording
@@ -65,14 +65,14 @@ final class DictationController {
         }
     }
 
-    func stop(emptyRecordingMessage: String = "No usable microphone audio was captured.") {
+    func stop(emptyRecordingMessage: InterfaceText = "没有录到可用的麦克风音频。") {
         guard state == .recording else { return }
         recordingID &+= 1
         timeout?.cancel()
         timeout = nil
         let samples = recorder.stop()
         guard !samples.isEmpty else {
-            reportError?(emptyRecordingMessage)
+            reportError?(AudioInputError(emptyRecordingMessage))
             state = .idle
             return
         }
@@ -132,7 +132,7 @@ final class DictationController {
             } catch is CancellationError {
             } catch {
                 if let error = error as? AudioInputError, error.noSpeech { return }
-                if !Task.isCancelled, workID == currentWork { reportError?(error.localizedDescription) }
+                if !Task.isCancelled, workID == currentWork { reportError?(error) }
             }
         }
         work = task
@@ -180,7 +180,7 @@ final class DictationController {
                 await apply(result)
             } catch is CancellationError {
             } catch {
-                if !Task.isCancelled, workID == currentWork { reportError?(error.localizedDescription) }
+                if !Task.isCancelled, workID == currentWork { reportError?(error) }
             }
         }
         work = task

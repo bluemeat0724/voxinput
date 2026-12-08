@@ -6,7 +6,9 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
 
         static let supported = allCases.filter { $0 != .custom }
 
-        var title: String {
+        var title: String { titleText.string }
+
+        var titleText: InterfaceText {
             switch self {
             case .deepSeek: "DeepSeek"
             case .tokenPlan: "阿里 · Token Plan"
@@ -44,7 +46,9 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
             geminiLevel != nil || self == .reasoningEffortMinimal || self == .reasoningEffortLow
         }
 
-        var title: String {
+        var title: String { titleText.string }
+
+        var titleText: InterfaceText {
             if let geminiLevel { return "最低（\(geminiLevel)）" }
             if self == .reasoningEffortMinimal { return "最低（minimal）" }
             if self == .reasoningEffortLow { return "最低（low）" }

@@ -11,7 +11,7 @@ final class AboutSettingsView: NSStackView {
         case verifying(UpdateRelease)
         case preparing(UpdateRelease)
         case manualDMGReady(UpdateRelease, dmgURL: URL)
-        case failed(String, release: UpdateRelease?)
+        case failed(InterfaceText, release: UpdateRelease?)
     }
 
     private let appInfo: AppInfo
@@ -19,18 +19,18 @@ final class AboutSettingsView: NSStackView {
     private let preferences: UserDefaults
     private let onPrepareTerminateForUpdate: () -> Bool
 
-    private let copyInfoButton = NSButton(title: "复制版本信息", target: nil, action: nil)
-    private let openReleasesButton = NSButton(title: "GitHub 发布页", target: nil, action: nil)
+    private let copyInfoButton = NSButton(localizedTitle: "复制版本信息", target: nil, action: nil)
+    private let openReleasesButton = NSButton(localizedTitle: "GitHub 发布页", target: nil, action: nil)
     private let copyFeedbackLabel = NSTextField(labelWithString: "")
 
-    private let includePrereleases = NSButton(checkboxWithTitle: "包含预发行版（Pre-release）", target: nil, action: nil)
+    private let includePrereleases = NSButton(localizedCheckbox: "包含预发行版（Pre-release）", target: nil, action: nil)
     private let updateStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let capabilityNoteLabel = NSTextField(wrappingLabelWithString: "")
     private let progress = NSProgressIndicator()
-    private let primaryActionButton = NSButton(title: "检查更新", target: nil, action: nil)
-    private let recheckButton = NSButton(title: "重新检查", target: nil, action: nil)
-    private let viewReleaseButton = NSButton(title: "在浏览器中查看", target: nil, action: nil)
-    private let releaseNotesTitle = NSTextField(labelWithString: "更新说明")
+    private let primaryActionButton = NSButton(localizedTitle: "检查更新", target: nil, action: nil)
+    private let recheckButton = NSButton(localizedTitle: "重新检查", target: nil, action: nil)
+    private let viewReleaseButton = NSButton(localizedTitle: "在浏览器中查看", target: nil, action: nil)
+    private let releaseNotesTitle = NSTextField(localizedLabel: "更新说明")
     private let releaseNotesScroll = NSScrollView()
     private let releaseNotesView = NSTextView()
 
@@ -66,14 +66,14 @@ final class AboutSettingsView: NSStackView {
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.setAccessibilityElement(false)
 
-        let titleLabel = NSTextField(labelWithString: appInfo.appName)
+        let titleLabel = NSTextField(localizedLabel: appInfo.displayName)
         titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
         titleLabel.isSelectable = true
 
-        let versionLabel = NSTextField(labelWithString: appInfo.subtitleDisplay)
+        let versionLabel = NSTextField(localizedLabel: appInfo.subtitleText)
         versionLabel.textColor = .secondaryLabelColor
         versionLabel.isSelectable = true
-        versionLabel.setAccessibilityLabel("当前版本，\(appInfo.subtitleDisplay)")
+        versionLabel.setLocalizedAccessibilityLabel("当前版本，\(appInfo.subtitleText)")
 
         let systemLabel = NSTextField(labelWithString: "\(appInfo.osVersionDescription) · \(appInfo.architecture)")
         systemLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -91,40 +91,33 @@ final class AboutSettingsView: NSStackView {
         headerRow.spacing = 14
 
         // Compact metadata grid
-        let bundleIDValue = NSTextField(labelWithString: appInfo.bundleIdentifier ?? "无")
+        let bundleIDValue = NSTextField(localizedLabel: appInfo.bundleIdentifier.map(InterfaceText.verbatim) ?? "无")
         bundleIDValue.textColor = .secondaryLabelColor
         bundleIDValue.isSelectable = true
         bundleIDValue.usesSingleLineMode = true
         bundleIDValue.lineBreakMode = .byTruncatingMiddle
 
-        let pathValue = NSTextField(labelWithString: appInfo.installPathDisplay)
+        let pathValue = NSTextField(wrappingLabelWithString: appInfo.installPathDisplay)
         pathValue.textColor = .secondaryLabelColor
         pathValue.isSelectable = true
-        pathValue.usesSingleLineMode = true
-        pathValue.lineBreakMode = .byTruncatingMiddle
+        pathValue.lineBreakMode = .byCharWrapping
         pathValue.toolTip = appInfo.bundleURL.path
-        pathValue.setAccessibilityLabel("安装路径：\(appInfo.installPathDisplay)")
+        pathValue.setLocalizedAccessibilityLabel("安装路径：\(appInfo.installPathDisplay)")
 
-        let infoGrid = NSGridView(views: [
-            [Self.makeKeyLabel("Bundle ID"), bundleIDValue],
-            [Self.makeKeyLabel("安装路径"), pathValue],
-        ])
-        infoGrid.columnSpacing = 12
+        let infoFields: [(InterfaceText, NSTextField)] = [("Bundle ID", bundleIDValue), ("安装路径", pathValue)]
+        let infoGrid = NSGridView(views: infoFields.map { [NSTextField(localizedLabel: $0.0), $0.1] })
+        infoGrid.sizeLabelColumn(for: infoFields.map(\.0))
         infoGrid.rowSpacing = 6
-        infoGrid.rowAlignment = .firstBaseline
-        infoGrid.column(at: 0).width = 80
-        infoGrid.column(at: 0).xPlacement = .leading
-        infoGrid.column(at: 1).xPlacement = .fill
         bundleIDValue.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         pathValue.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         // Info actions
         copyInfoButton.target = self
         copyInfoButton.action = #selector(copyVersionInfo)
-        copyInfoButton.setAccessibilityHelp("复制当前版本号、构建通道与系统环境信息到剪贴板。")
+        copyInfoButton.setLocalizedAccessibilityHelp("复制当前版本号、构建通道与系统环境信息到剪贴板。")
         openReleasesButton.target = self
         openReleasesButton.action = #selector(openReleasesPage)
-        openReleasesButton.setAccessibilityHelp("在浏览器中打开 VoxInput 的 GitHub 发布页。")
+        openReleasesButton.setLocalizedAccessibilityHelp("在浏览器中打开 VoxInput 的 GitHub 发布页。")
         copyFeedbackLabel.textColor = .secondaryLabelColor
         copyFeedbackLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         copyFeedbackLabel.isHidden = true
@@ -138,14 +131,14 @@ final class AboutSettingsView: NSStackView {
         separator.boxType = .separator
 
         // Update section
-        let updateHeading = NSTextField(labelWithString: "应用更新")
+        let updateHeading = NSTextField(localizedLabel: "应用更新")
         updateHeading.font = .systemFont(ofSize: 13, weight: .semibold)
 
         let includePre = preferences.object(forKey: AppUpdateClient.includePrereleasesKey) as? Bool ?? true
         includePrereleases.state = includePre ? .on : .off
         includePrereleases.target = self
         includePrereleases.action = #selector(toggleIncludePrereleases)
-        includePrereleases.setAccessibilityHelp("开启后，检查更新时会包含 GitHub 上标记为 Pre-release 的预发行版本。")
+        includePrereleases.setLocalizedAccessibilityHelp("开启后，检查更新时会包含 GitHub 上标记为 Pre-release 的预发行版本。")
 
         updateStatusLabel.textColor = .secondaryLabelColor
         updateStatusLabel.isSelectable = true
@@ -154,7 +147,7 @@ final class AboutSettingsView: NSStackView {
         capabilityNoteLabel.textColor = .secondaryLabelColor
         capabilityNoteLabel.isSelectable = true
         if let reason = self.capability.manualReason {
-            capabilityNoteLabel.stringValue = reason
+            capabilityNoteLabel.setText(reason)
             capabilityNoteLabel.isHidden = false
         } else {
             capabilityNoteLabel.isHidden = true
@@ -164,7 +157,7 @@ final class AboutSettingsView: NSStackView {
         progress.minValue = 0
         progress.maxValue = 1
         progress.isHidden = true
-        progress.setAccessibilityLabel("更新进度")
+        progress.setLocalizedAccessibilityLabel("更新进度")
 
         primaryActionButton.target = self
         primaryActionButton.action = #selector(handlePrimaryAction)
@@ -195,7 +188,7 @@ final class AboutSettingsView: NSStackView {
         releaseNotesView.textContainer?.widthTracksTextView = true
         releaseNotesView.textContainerInset = NSSize(width: 6, height: 6)
         releaseNotesView.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        releaseNotesView.setAccessibilityLabel("版本更新说明")
+        releaseNotesView.setLocalizedAccessibilityLabel("版本更新说明")
 
         let views: [NSView] = [
             headerRow,
@@ -240,12 +233,6 @@ final class AboutSettingsView: NSStackView {
         refreshUI()
     }
 
-    private static func makeKeyLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.textColor = .labelColor
-        return label
-    }
-
     private static func resolveAppIcon() -> NSImage? {
         if let appIcon = NSApp?.applicationIconImage, appIcon.isValid {
             return appIcon
@@ -287,11 +274,11 @@ final class AboutSettingsView: NSStackView {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         guard pasteboard.setString(appInfo.diagnosticsSummary, forType: .string) else {
-            copyFeedbackLabel.stringValue = "复制失败"
+            copyFeedbackLabel.setText("复制失败")
             copyFeedbackLabel.isHidden = false
             return
         }
-        copyFeedbackLabel.stringValue = "已复制"
+        copyFeedbackLabel.setText("已复制")
         copyFeedbackLabel.isHidden = false
         copyFeedbackTask?.cancel()
         copyFeedbackTask = Task { [weak self] in
@@ -369,7 +356,7 @@ final class AboutSettingsView: NSStackView {
                 self.state = .idle
             } catch {
                 guard let self, self.activeTaskID == taskID else { return }
-                self.state = .failed(error.localizedDescription, release: nil)
+                self.state = .failed(InterfaceText(error: error), release: nil)
             }
             if let self, self.activeTaskID == taskID {
                 self.activeTask = nil
@@ -535,7 +522,7 @@ final class AboutSettingsView: NSStackView {
                 self.state = .failed("已取消下载。", release: release)
             } catch {
                 guard let self, self.activeTaskID == taskID else { return }
-                self.state = .failed(error.localizedDescription, release: release)
+                self.state = .failed(InterfaceText(error: error), release: release)
             }
 
             if let self, self.activeTaskID == taskID {
@@ -549,10 +536,10 @@ final class AboutSettingsView: NSStackView {
     private func confirmSignerChange(for release: UpdateRelease) async -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "新版应用的签名证书与当前版本不同"
-        alert.informativeText = "VoxInput \(release.version) 已通过 SHA-256 与代码签名验证，但签名证书与当前安装的版本不一致。继续安装并重启后，可能需要在「系统设置 → 隐私与安全」重新确认麦克风、辅助功能或输入监控权限。"
-        alert.addButton(withTitle: "继续安装并重启")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = localized("新版应用的签名证书与当前版本不同")
+        alert.informativeText = localized("VoxInput \(release.version) 已通过 SHA-256 与代码签名验证，但签名证书与当前安装的版本不一致。继续安装并重启后，可能需要在「系统设置 → 隐私与安全」重新确认麦克风、辅助功能或输入监控权限。")
+        alert.addButton(withTitle: localized("继续安装并重启"))
+        alert.addButton(withTitle: localized("取消"))
         if let window {
             let response = await alert.beginSheetModal(for: window)
             return response == .alertFirstButtonReturn
@@ -562,27 +549,28 @@ final class AboutSettingsView: NSStackView {
 
     private func refreshUI() {
         includePrereleases.isEnabled = !isBusy
+        primaryActionButton.toolTip = nil
 
         switch state {
         case .idle:
             if let version = appInfo.shortVersion {
-                updateStatusLabel.stringValue = "当前版本 \(version)。点击「检查更新」查看 GitHub 最新版本。"
+                updateStatusLabel.stringValue = localized("当前版本 \(version)。点击「检查更新」查看 GitHub 最新版本。")
             } else {
-                updateStatusLabel.stringValue = "当前为未打包构建。点击「检查更新」查看 GitHub 最新版本。"
+                updateStatusLabel.stringValue = localized("当前为未打包构建。点击「检查更新」查看 GitHub 最新版本。")
             }
             progress.isHidden = true
             progress.stopAnimation(nil)
-            primaryActionButton.title = "检查更新"
+            primaryActionButton.title = localized("检查更新")
             primaryActionButton.isEnabled = true
             recheckButton.isHidden = true
             viewReleaseButton.isHidden = true
 
         case .checking:
-            updateStatusLabel.stringValue = "正在向 GitHub 检查更新…"
+            updateStatusLabel.stringValue = localized("正在向 GitHub 检查更新…")
             progress.isHidden = false
             progress.isIndeterminate = true
             progress.startAnimation(nil)
-            primaryActionButton.title = "取消检查"
+            primaryActionButton.title = localized("取消检查")
             primaryActionButton.isEnabled = true
             recheckButton.isHidden = true
             viewReleaseButton.isHidden = true
@@ -590,30 +578,30 @@ final class AboutSettingsView: NSStackView {
         case .upToDate(let latest, let checkedAt):
             let time = Self.timeFormatter.string(from: checkedAt)
             if let latest {
-                updateStatusLabel.stringValue = "当前已是最新版本（最新为 \(latest.tagName) · 上次检查 \(time)）。"
+                updateStatusLabel.stringValue = localized("当前已是最新版本（最新为 \(latest.tagName) · 上次检查 \(time)）。")
             } else if includePrereleases.state == .off {
-                updateStatusLabel.stringValue = "未找到可用的正式发行版（上次检查 \(time)）。若需获取预发行版，请勾选「包含预发行版」。"
+                updateStatusLabel.stringValue = localized("未找到可用的正式发行版（上次检查 \(time)）。若需获取预发行版，请勾选「包含预发行版」。")
             } else {
-                updateStatusLabel.stringValue = "未找到可用的更新版本（上次检查 \(time)）。"
+                updateStatusLabel.stringValue = localized("未找到可用的更新版本（上次检查 \(time)）。")
             }
             progress.isHidden = true
             progress.stopAnimation(nil)
-            primaryActionButton.title = "检查更新"
+            primaryActionButton.title = localized("检查更新")
             primaryActionButton.isEnabled = true
             recheckButton.isHidden = true
             viewReleaseButton.isHidden = latest == nil
 
         case .available(let release):
-            let tag = release.isPrerelease ? "\(release.tagName)（预发行版）" : release.tagName
+            let tag = release.isPrerelease ? localized("\(release.tagName)（预发行版）") : release.tagName
             let sizeText = release.dmgSize > 0
-                ? " · 约 \(ByteCountFormatter.string(fromByteCount: release.dmgSize, countStyle: .file))"
+                ? localized(" · 约 \(ByteCountFormatter.string(fromByteCount: release.dmgSize, countStyle: .file))")
                 : ""
-            updateStatusLabel.stringValue = "发现新版本 \(tag)\(sizeText)。"
+            updateStatusLabel.stringValue = localized("发现新版本 \(tag)\(sizeText)。")
             progress.isHidden = true
             progress.stopAnimation(nil)
-            primaryActionButton.title = capability.supportsAutomaticInstall ? "下载并安装更新" : "下载更新 DMG"
+            primaryActionButton.title = localized(capability.supportsAutomaticInstall ? "下载并安装更新" : "下载更新 DMG")
             primaryActionButton.isEnabled = editable || !capability.supportsAutomaticInstall
-            primaryActionButton.toolTip = primaryActionButton.isEnabled ? nil : "请等待当前听写完成后再安装更新。"
+            primaryActionButton.toolTip = primaryActionButton.isEnabled ? nil : localized("请等待当前听写完成后再安装更新。")
             recheckButton.isHidden = false
             recheckButton.isEnabled = true
             viewReleaseButton.isHidden = false
@@ -622,44 +610,44 @@ final class AboutSettingsView: NSStackView {
             let percent = Int((fraction * 100).rounded())
             if bps > 0 {
                 let rate = ByteCountFormatter.string(fromByteCount: bps, countStyle: .decimal)
-                updateStatusLabel.stringValue = "正在下载 VoxInput \(release.version)… \(percent)% · \(rate)/s"
+                updateStatusLabel.stringValue = localized("正在下载 VoxInput \(release.version)… \(percent)% · \(rate)/s")
             } else {
-                updateStatusLabel.stringValue = "正在下载 VoxInput \(release.version)… \(percent)%"
+                updateStatusLabel.stringValue = localized("正在下载 VoxInput \(release.version)… \(percent)%")
             }
             progress.isHidden = false
             progress.isIndeterminate = false
             progress.stopAnimation(nil)
             progress.doubleValue = fraction
-            primaryActionButton.title = "取消下载"
+            primaryActionButton.title = localized("取消下载")
             primaryActionButton.isEnabled = true
             recheckButton.isHidden = true
             viewReleaseButton.isHidden = false
 
         case .verifying(let release):
-            updateStatusLabel.stringValue = "正在校验 VoxInput \(release.version) 的 SHA-256…"
+            updateStatusLabel.stringValue = localized("正在校验 VoxInput \(release.version) 的 SHA-256…")
             progress.isHidden = false
             progress.isIndeterminate = true
             progress.startAnimation(nil)
-            primaryActionButton.title = "正在校验…"
+            primaryActionButton.title = localized("正在校验…")
             primaryActionButton.isEnabled = false
             recheckButton.isHidden = true
             viewReleaseButton.isHidden = false
 
         case .preparing(let release):
-            updateStatusLabel.stringValue = "正在验证签名并准备替换 VoxInput \(release.version)…"
+            updateStatusLabel.stringValue = localized("正在验证签名并准备替换 VoxInput \(release.version)…")
             progress.isHidden = false
             progress.isIndeterminate = true
             progress.startAnimation(nil)
-            primaryActionButton.title = "正在准备安装…"
+            primaryActionButton.title = localized("正在准备安装…")
             primaryActionButton.isEnabled = false
             recheckButton.isHidden = true
             viewReleaseButton.isHidden = false
 
         case .manualDMGReady(let release, let dmgURL):
-            updateStatusLabel.stringValue = "已校验并打开 \(dmgURL.lastPathComponent)。请先退出 VoxInput，再将 VoxInput.app 拖入「应用程序」替换旧版。"
+            updateStatusLabel.stringValue = localized("已校验并打开 \(dmgURL.lastPathComponent)。请先退出 VoxInput，再将 VoxInput.app 拖入「应用程序」替换旧版。")
             progress.isHidden = true
             progress.stopAnimation(nil)
-            primaryActionButton.title = "打开更新 DMG"
+            primaryActionButton.title = localized("打开更新 DMG")
             primaryActionButton.isEnabled = true
             recheckButton.isHidden = false
             recheckButton.isEnabled = true
@@ -667,17 +655,17 @@ final class AboutSettingsView: NSStackView {
             _ = release
 
         case .failed(let message, let release):
-            updateStatusLabel.stringValue = message
+            updateStatusLabel.stringValue = message.string
             progress.isHidden = true
             progress.stopAnimation(nil)
             if release != nil {
-                primaryActionButton.title = capability.supportsAutomaticInstall ? "重试更新" : "重试下载"
+                primaryActionButton.title = localized(capability.supportsAutomaticInstall ? "重试更新" : "重试下载")
                 primaryActionButton.isEnabled = editable || !capability.supportsAutomaticInstall
                 recheckButton.isHidden = false
                 recheckButton.isEnabled = true
                 viewReleaseButton.isHidden = false
             } else {
-                primaryActionButton.title = "重试检查"
+                primaryActionButton.title = localized("重试检查")
                 primaryActionButton.isEnabled = true
                 recheckButton.isHidden = true
                 viewReleaseButton.isHidden = true

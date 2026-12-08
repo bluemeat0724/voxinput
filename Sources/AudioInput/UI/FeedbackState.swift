@@ -4,7 +4,7 @@ enum FeedbackWriting: Equatable {
     case submittingPaste
     case confirmingReplace
 
-    var title: String {
+    var title: InterfaceText {
         switch self {
         case .submittingPaste: "正在输入"
         case .confirmingReplace: "正在替换"
@@ -16,10 +16,10 @@ enum FeedbackKind: Equatable {
     case hidden
     case recording
     case preparingModel(modelTitle: String)
-    case recognizing(sourceTitle: String, uploading: Bool)
-    case refining(serviceTitle: String)
+    case recognizing(sourceTitle: InterfaceText, uploading: Bool)
+    case refining(serviceTitle: InterfaceText)
     case correcting(modelTitle: String)
-    case rewriting(templateName: String)
+    case rewriting(templateName: InterfaceText)
     case writing(FeedbackWriting)
     case pasted
     case copiedToClipboard
@@ -32,7 +32,7 @@ enum FeedbackKind: Equatable {
     case supplementSkipped(ReplacementFailure)
     case rewriteUnchanged
     case rewriteSkipped(ReplacementFailure)
-    case notice(title: String, detail: String?, blocking: Bool)
+    case notice(title: InterfaceText, detail: InterfaceText?, blocking: Bool)
 
     var isInProgress: Bool {
         switch self {
@@ -76,9 +76,9 @@ struct FeedbackSnapshot: Equatable {
     var cardDetail: String? { FeedbackState.detail(for: kind) }
     var accessibilityLabel: String {
         if kind == .recording, let elapsedText {
-            return "\(cardTitle)，已录 \(elapsedText)"
+            return localized("\(cardTitle)，已录 \(elapsedText)")
         }
-        if let detail = cardDetail { return "\(cardTitle)。\(detail)" }
+        if let detail = cardDetail { return localized("\(cardTitle)。\(detail)") }
         return cardTitle
     }
 
@@ -92,22 +92,24 @@ enum FeedbackState {
     static let cancelledDuration: TimeInterval = 2
     static let softNoticeDuration: TimeInterval = 4
 
-    static func title(for kind: FeedbackKind) -> String {
+    static func title(for kind: FeedbackKind) -> String { titleText(for: kind).string }
+
+    static func titleText(for kind: FeedbackKind) -> InterfaceText {
         switch kind {
         case .hidden: "空闲"
         case .recording: "正在录音"
         case .preparingModel: "正在准备模型"
         case .recognizing(let sourceTitle, let uploading):
-            if uploading, !sourceTitle.isEmpty {
+            if uploading, !sourceTitle.string.isEmpty {
                 "正在识别 · \(sourceTitle)"
             } else {
                 "正在识别"
             }
         case .refining(let serviceTitle):
-            serviceTitle.isEmpty ? "正在云端重识别" : "正在云端重识别 · \(serviceTitle)"
+            serviceTitle.string.isEmpty ? "正在云端重识别" : "正在云端重识别 · \(serviceTitle)"
         case .correcting(let modelTitle): "正在纠错 · \(modelTitle)"
         case .rewriting(let templateName):
-            templateName.isEmpty ? "正在改写" : "正在改写 · \(templateName)"
+            templateName.string.isEmpty ? "正在改写" : "正在改写 · \(templateName)"
         case .writing(let writing): writing.title
         case .pasted: "已输入"
         case .copiedToClipboard: "已复制到剪贴板"
@@ -124,10 +126,19 @@ enum FeedbackState {
         }
     }
 
+    static func errorTitle(for reason: AudioInputError.Reason) -> InterfaceText {
+        switch reason {
+        case .failure: "识别失败"
+        case .microphone: "需要麦克风权限"
+        case .accessibility: "需要辅助功能权限"
+        case .noSpeech: "未识别到语音"
+        }
+    }
+
     static func detail(for kind: FeedbackKind) -> String? {
         switch kind {
         case .recognizing(_, true), .refining:
-            "正在上传"
+            localized("正在上传")
         case .supplementSkipped(let reason), .rewriteSkipped(let reason):
             reason.message
         default:
@@ -165,9 +176,9 @@ enum FeedbackState {
 
     static func recognizingKind(source: Configuration.Source, localModelTitle: String? = nil) -> FeedbackKind {
         if source == .local {
-            return .recognizing(sourceTitle: localModelTitle ?? "", uploading: false)
+            return .recognizing(sourceTitle: .verbatim(localModelTitle ?? ""), uploading: false)
         }
-        return .recognizing(sourceTitle: source.title, uploading: true)
+        return .recognizing(sourceTitle: source.titleText, uploading: true)
     }
 
     static func formatElapsed(_ seconds: TimeInterval, limit: Int = AudioRecorder.maxSeconds) -> String {
@@ -195,12 +206,12 @@ enum FeedbackState {
     }
 
     static func refiningKind(serviceTitle: String?) -> FeedbackKind {
-        .refining(serviceTitle: serviceTitle ?? "")
+        .refining(serviceTitle: .verbatim(serviceTitle ?? ""))
     }
 
     static func selfCheck() throws {
         func expect<T: Equatable>(_ actual: T, _ expected: T, _ message: String) throws {
-            guard actual == expected else { throw AudioInputError(message) }
+            guard actual == expected else { throw AudioInputError(.verbatim(message)) }
         }
 
         try expect(title(for: .recording), "正在录音", "Recording title was wrong.")

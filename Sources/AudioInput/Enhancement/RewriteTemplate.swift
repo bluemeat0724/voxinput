@@ -10,6 +10,16 @@ struct RewriteTemplate: Codable, Equatable, Identifiable {
     var prompt: String
     var isBuiltIn = false
 
+    var displayName: InterfaceText {
+        guard name == Self.builtIn(for: id)?.name else { return .verbatim(name) }
+        return switch id {
+        case Self.englishToChineseID: "英文翻译中文"
+        case Self.chineseToEnglishID: "中文翻译英文"
+        case Self.polishEnglishID: "润色英文"
+        default: .verbatim(name)
+        }
+    }
+
     static let defaults: [Self] = [
         Self(
             id: englishToChineseID,
