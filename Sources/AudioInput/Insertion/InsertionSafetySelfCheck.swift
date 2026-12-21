@@ -325,6 +325,25 @@ extension InsertionSafety {
         try expect(field.operations.filter { $0 == "write" }.count, 1, "The no-op AX write should happen once.")
         try expect(field.operations.filter { $0 == "paste" }.count, 1, "Fallback should paste exactly once.")
 
+        let repeated = NSRange(location: 0, length: 4)
+        field.reset(value: "你好你好", selection: repeated)
+        field.writeIsNoOp = true
+        let shortened = await replace(
+            original: "你好你好", replacement: "你好", range: repeated,
+            target: field.target(usePaste: true), now: now, sleep: sleep
+        )
+        try expect(shortened.outcome, .replacedByPaste, "Unchanged repeated text must allow a single safe fallback.")
+        try expect(field.value, "你好", "Fallback should remove exactly one copy.")
+        try expect(field.operations.filter { $0 == "paste" }.count, 1, "Repeated text must only paste once.")
+
+        field.reset(value: "你好🎉世界", selection: start)
+        field.divergeAfterWrite = "你好👍世界"
+        field.moveSelectionAfterWrite = NSRange(location: 0, length: 1)
+        let moved = await replace(original: "🎉", replacement: "👍", range: start,
+                                  target: field.target(), now: now, sleep: sleep)
+        try expect(moved.outcome, .replacedCursorUncollapsed, "A moved selection should not invalidate confirmed text.")
+        try expect(field.selection, NSRange(location: 0, length: 1), "Confirmation must preserve a new user selection.")
+
         field.reset(value: "你好🎉世界", selection: NSRange(location: 6, length: 0))
         field.staleReadAfterWrite = true
         field.staleReadLimit = 2

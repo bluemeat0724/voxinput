@@ -16,29 +16,29 @@ struct DictionaryEntry: Codable, Equatable {
     private static let limit = 8 * 1024
 
     static func load(from file: URL = Self.file) throws -> [Self] {
-        do {
-            let reader = try FileHandle(forReadingFrom: file)
-            defer { try? reader.close() }
-            let data = try reader.read(upToCount: limit + 1) ?? Data()
-            guard data.count <= limit else { throw AudioInputError("词典超过 8 KiB。") }
-            return try validated(JSONDecoder().decode([Self].self, from: data))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return []
-        } catch let error as AudioInputError {
-            throw error
-        } catch {
-            throw AudioInputError("无法读取词典。请检查 correction-dictionary.json 后重新打开设置。")
-        }
+        guard let data = try Configuration.readBoundedData(
+            at: file,
+            limit: limit,
+            oversizedMessage: "词典超过 8 KiB。",
+            readErrorMessage: "无法读取词典。请检查 correction-dictionary.json 后重新打开设置。"
+        ) else { return [] }
+        do { return try validated(JSONDecoder().decode([Self].self, from: data)) }
+        catch let error as AudioInputError { throw error }
+        catch { throw AudioInputError("无法读取词典。请检查 correction-dictionary.json 后重新打开设置。") }
     }
 
     static func save(_ entries: [Self], to file: URL = Self.file) throws -> [Self] {
-        let entries = try validated(entries)
-        do { try Configuration.saveProfile(entries, at: file) }
+        let (entries, data) = try validatedEncoded(entries)
+        do { try Configuration.saveProfile(data, at: file) }
         catch { throw AudioInputError("无法保存词典。请检查配置目录权限和磁盘空间。") }
         return entries
     }
 
     private static func validated(_ entries: [Self]) throws -> [Self] {
+        try validatedEncoded(entries).entries
+    }
+
+    private static func validatedEncoded(_ entries: [Self]) throws -> (entries: [Self], data: Data) {
         var owners: [String: Int] = [:]
         let entries = try entries.enumerated().map { row, entry in
             let standard = entry.standard.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -68,7 +68,8 @@ struct DictionaryEntry: Codable, Equatable {
             }
             return Self(standard: standard, misrecognitions: misrecognitions)
         }
-        guard try JSONEncoder().encode(entries).count <= limit else { throw AudioInputError("词典超过 8 KiB。") }
-        return entries
+        let data = try JSONEncoder().encode(entries)
+        guard data.count <= limit else { throw AudioInputError("词典超过 8 KiB。") }
+        return (entries, data)
     }
 }

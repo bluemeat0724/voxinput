@@ -62,38 +62,44 @@ struct RewriteTemplate: Codable, Equatable, Identifiable {
     static let fileLimit = 64 * 1024
 
     static func load(from file: URL = Self.file) throws -> [Self] {
-        do {
-            let reader = try FileHandle(forReadingFrom: file)
-            defer { try? reader.close() }
-            let data = try reader.read(upToCount: fileLimit + 1) ?? Data()
-            guard data.count <= fileLimit else {
-                throw AudioInputError("改写模板配置超过 64 KiB。请备份或清理 \(file.lastPathComponent) 后重新打开设置。")
-            }
-            return try validated(JSONDecoder().decode([Self].self, from: data))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return defaults
-        } catch let error as AudioInputError {
-            throw error
-        } catch {
-            throw AudioInputError("无法读取改写模板配置。请检查 \(file.lastPathComponent) 后重新打开设置。")
-        }
+        guard let data = try Configuration.readBoundedData(
+            at: file,
+            limit: fileLimit,
+            oversizedMessage: "改写模板配置超过 64 KiB。请备份或清理 \(file.lastPathComponent) 后重新打开设置。",
+            readErrorMessage: "无法读取改写模板配置。请检查 \(file.lastPathComponent) 后重新打开设置。"
+        ) else { return defaults }
+        do { return try validated(JSONDecoder().decode([Self].self, from: data)) }
+        catch let error as AudioInputError { throw error }
+        catch { throw AudioInputError("无法读取改写模板配置。请检查 \(file.lastPathComponent) 后重新打开设置。") }
     }
 
     static func save(_ templates: [Self], to file: URL = Self.file) throws -> [Self] {
-        let templates = try validated(templates)
-        let data: Data
-        do { data = try JSONEncoder().encode(templates) }
-        catch { throw AudioInputError("无法保存改写模板配置。请检查配置目录权限和磁盘空间。") }
-        guard data.count <= fileLimit else {
-            throw AudioInputError("改写模板配置超过 64 KiB 上限。")
-        }
+        let (normalized, data) = try validatedEncoded(templates)
         do { try Configuration.saveProfile(data, at: file) }
         catch { throw AudioInputError("无法保存改写模板配置。请检查配置目录权限和磁盘空间。") }
-        return templates
+        return normalized
     }
 
     static func restoringDefaults(in templates: [Self]) -> [Self] {
         var result = templates
+        let builtInIDs = Set(defaults.map(\.id))
+        let builtInNames = Set(defaults.map { $0.name.lowercased() })
+        var usedNames = builtInNames
+        for index in result.indices where !builtInIDs.contains(result[index].id) {
+            let trimmed = result[index].name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if usedNames.contains(trimmed.lowercased()) {
+                var suffix = 2
+                var candidate = "\(trimmed) (\(suffix))"
+                while usedNames.contains(candidate.lowercased()) {
+                    suffix += 1
+                    candidate = "\(trimmed) (\(suffix))"
+                }
+                result[index].name = candidate
+                usedNames.insert(candidate.lowercased())
+            } else {
+                usedNames.insert(trimmed.lowercased())
+            }
+        }
         for builtIn in defaults {
             if let index = result.firstIndex(where: { $0.id == builtIn.id }) {
                 result[index] = builtIn
@@ -105,6 +111,10 @@ struct RewriteTemplate: Codable, Equatable, Identifiable {
     }
 
     private static func validated(_ templates: [Self]) throws -> [Self] {
+        try validatedEncoded(templates).templates
+    }
+
+    private static func validatedEncoded(_ templates: [Self]) throws -> (templates: [Self], data: Data) {
         guard !templates.isEmpty else {
             throw AudioInputError("至少需要保留一个改写模板。")
         }
@@ -127,10 +137,13 @@ struct RewriteTemplate: Codable, Equatable, Identifiable {
             }
             return Self(id: template.id, name: name, prompt: prompt, isBuiltIn: builtIn(for: template.id) != nil)
         }
-        guard (try? JSONEncoder().encode(normalized).count) ?? Int.max <= fileLimit else {
+        let data: Data
+        do { data = try JSONEncoder().encode(normalized) }
+        catch { throw AudioInputError("无法保存改写模板配置。请检查配置目录权限和磁盘空间。") }
+        guard data.count <= fileLimit else {
             throw AudioInputError("改写模板配置超过 64 KiB 上限。")
         }
-        return normalized
+        return (normalized, data)
     }
 }
 

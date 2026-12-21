@@ -82,7 +82,7 @@ extension SupplementRecognition {
         }
 
         let focus = AXUIElementCreateApplication(1)
-        let confirmed = InsertionCredential(pid: 1, focus: focus, field: focus, transcript: "原文🎉",
+        let confirmed = InsertionCredential(target: InsertionTarget(pid: 1, field: focus), transcript: "原文🎉",
                                             utf16Range: NSRange(location: 0, length: 3))
         store.record(samples: [0.2], transcript: "原文🎉", insertion: .confirmed(confirmed), now: start)
         guard let replacedLease = store.begin(now: start) else {
@@ -149,7 +149,7 @@ extension SupplementRecognition {
         let store = RefineTakeStore()
         let start = 2_100.0
         let focus = AXUIElementCreateApplication(1)
-        let confirmed = InsertionCredential(pid: 1, focus: focus, field: focus, transcript: "原文🎉",
+        let confirmed = InsertionCredential(target: InsertionTarget(pid: 1, field: focus), transcript: "原文🎉",
                                             utf16Range: NSRange(location: 0, length: 3))
         store.record(samples: [0.3], transcript: "  原文🎉\n", insertion: .confirmed(confirmed), now: start)
         guard let lease = store.begin(now: start) else {
@@ -195,7 +195,7 @@ extension SupplementRecognition {
         let store = RefineTakeStore()
         let start = 2_200.0
         let focus = AXUIElementCreateApplication(1)
-        let confirmed = InsertionCredential(pid: 1, focus: focus, field: focus, transcript: "你好。",
+        let confirmed = InsertionCredential(target: InsertionTarget(pid: 1, field: focus), transcript: "你好。",
                                             utf16Range: NSRange(location: 0, length: 3))
         store.record(samples: [0.3], transcript: "你好。", insertion: .confirmed(confirmed), now: start)
         guard let replacedLease = store.begin(now: start) else {

@@ -167,7 +167,9 @@ struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConvertible 
         guard corePieces.count == 2 || corePieces.count == 3 else { return nil }
         var numbers: [Int] = []
         for piece in corePieces {
-            guard !piece.isEmpty, piece.utf8.allSatisfy({ (48...57).contains($0) }),
+            guard !piece.isEmpty,
+                  !(piece.count > 1 && piece.first == "0"),
+                  piece.utf8.allSatisfy({ (48...57).contains($0) }),
                   let value = Int(piece), value >= 0 else { return nil }
             numbers.append(value)
         }
@@ -181,6 +183,9 @@ struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConvertible 
                       piece.utf8.allSatisfy({
                           (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45
                       }) else { return nil }
+                if piece.count > 1, piece.first == "0", piece.utf8.allSatisfy({ (48...57).contains($0) }) {
+                    return nil
+                }
                 parsed.append(String(piece))
             }
             prereleaseIdentifiers = parsed
@@ -207,11 +212,11 @@ struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConvertible 
             let rightNumeric = right.utf8.allSatisfy { (48...57).contains($0) }
             switch (leftNumeric, rightNumeric) {
             case (true, true):
-                if let l = UInt64(left), let r = UInt64(right) { return l < r }
                 let lTrim = left.drop(while: { $0 == "0" })
                 let rTrim = right.drop(while: { $0 == "0" })
                 if lTrim.count != rTrim.count { return lTrim.count < rTrim.count }
-                return lTrim < rTrim
+                if lTrim != rTrim { return lTrim < rTrim }
+                return left.count < right.count
             case (true, false):
                 return true
             case (false, true):
@@ -294,14 +299,25 @@ enum AppUpdateClient {
     }
 
     static func isTrustedDownloadURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(), !host.isEmpty else {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443,
+              let host = components.host?.lowercased(), !host.isEmpty else {
             return false
         }
-        return host == "github.com"
+        if host == "github.com"
             || host == "api.github.com"
             || host == "objects.githubusercontent.com"
-            || host == "release-assets.githubusercontent.com"
-            || host.hasSuffix(".githubusercontent.com")
+            || host == "release-assets.githubusercontent.com" {
+            return true
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3,
+              labels.suffix(2).elementsEqual(["githubusercontent", "com"]) else {
+            return false
+        }
+        return labels.dropLast(2).allSatisfy(Configuration.isValidDNSLabel)
     }
 
     static func parseSHA256Digest(_ raw: String?) -> String? {
@@ -498,118 +514,28 @@ enum AppUpdateClient {
         guard isTrustedDownloadURL(release.dmgURL) else {
             throw AudioInputError("更新包下载地址不受信任，已中止下载。")
         }
-        let activeTask = OSAllocatedUnfairLock<URLSessionDownloadTask?>(initialState: nil)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { completion in
-                let delegate = UpdateDownloadDelegate(
-                    expectedBytes: release.dmgSize,
-                    progress: progress,
-                    completion: completion
-                )
-                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-                var request = URLRequest(url: release.dmgURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-                request.setValue("VoxInput-Updater", forHTTPHeaderField: "User-Agent")
-                let task = session.downloadTask(with: request)
-                activeTask.withLock { active in
-                    active = task
-                    if Task.isCancelled { task.cancel() }
-                    else { task.resume() }
-                }
-            }
-        } onCancel: {
-            activeTask.withLock { $0?.cancel() }
-        }
+        var request = URLRequest(url: release.dmgURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.setValue("VoxInput-Updater", forHTTPHeaderField: "User-Agent")
+        return try await URLSession.downloadFile(
+            request: request,
+            expectedBytes: release.dmgSize,
+            configuration: configuration,
+            filenamePrefix: "voxinput-update-",
+            filenameExtension: "dmg",
+            httpErrorMessage: { "更新包下载失败（HTTP \($0)）。请重试。" },
+            validateRedirect: { url in
+                AppUpdateClient.isTrustedDownloadURL(url) ? nil : "更新下载跳转到了不受信任的地址，已中止。"
+            },
+            progress: progress
+        )
     }
 
     static func verifySHA256(of file: URL, expected: String) throws {
         guard let normalized = parseSHA256Digest(expected) else {
             throw AudioInputError("预期的 SHA-256 校验值格式无效。")
         }
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var sha = SHA256()
-        while try autoreleasepool(invoking: {
-            try Task.checkCancellation()
-            guard let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
-            sha.update(data: bytes)
-            return true
-        }) {}
-        let actual = sha.finalize().map { String(format: "%02x", $0) }.joined()
-        guard actual == normalized else {
+        guard try Configuration.sha256Hex(of: file) == normalized else {
             throw AudioInputError("更新包 SHA-256 校验失败，文件可能已损坏。请重新下载。")
-        }
-    }
-
-    private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-        let expectedBytes: Int64
-        let progress: @Sendable (Double, Int64) -> Void
-        let completion: CheckedContinuation<URL, Error>
-        private let minProgressInterval: Duration = .milliseconds(50)
-        private var lastProgressTime: ContinuousClock.Instant?
-        private var result: Result<URL, Error>?
-
-        init(expectedBytes: Int64,
-             progress: @escaping @Sendable (Double, Int64) -> Void,
-             completion: CheckedContinuation<URL, Error>) {
-            self.expectedBytes = expectedBytes
-            self.progress = progress
-            self.completion = completion
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest,
-                        completionHandler: @escaping (URLRequest?) -> Void) {
-            guard let url = request.url, AppUpdateClient.isTrustedDownloadURL(url) else {
-                result = .failure(AudioInputError("更新下载跳转到了不受信任的地址，已中止。"))
-                completionHandler(nil)
-                return
-            }
-            completionHandler(request)
-        }
-
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                        totalBytesExpectedToWrite: Int64) {
-            let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
-            let now = ContinuousClock.now
-            let isFirst = lastProgressTime == nil
-            let isComplete = expected > 0 && totalBytesWritten >= expected
-            if !isFirst, !isComplete, let last = lastProgressTime, now - last < minProgressInterval {
-                return
-            }
-            lastProgressTime = now
-            let fraction = expected > 0 ? min(1, Double(totalBytesWritten) / Double(expected)) : 0
-            progress(fraction, totalBytesWritten)
-        }
-
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didFinishDownloadingTo location: URL) {
-            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else {
-                result = .failure(AudioInputError("更新包下载失败（HTTP \(status)）。请重试。"))
-                return
-            }
-            let manager = FileManager.default
-            let downloaded = manager.temporaryDirectory.appendingPathComponent("voxinput-update-\(UUID().uuidString).dmg")
-            result = Result {
-                try manager.moveItem(at: location, to: downloaded)
-                return downloaded
-            }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            session.finishTasksAndInvalidate()
-            if let error {
-                if case .success(let file) = result { try? FileManager.default.removeItem(at: file) }
-                if case .failure(let existing) = result {
-                    completion.resume(throwing: existing)
-                } else {
-                    completion.resume(throwing: error)
-                }
-            } else {
-                completion.resume(with: result ?? .failure(URLError(.cannotCreateFile)))
-            }
         }
     }
 }

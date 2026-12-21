@@ -127,18 +127,25 @@ enum LocalModel: String, CaseIterable {
         let base = URL(string: "https://huggingface.co/FluidInference/sensevoice-small-coreml/resolve/74bdbe7/")!
         let total = downloadBytes
         var completed: Int64 = 0
-        for file in Self.coreMLFiles {
+        var replacements: Set<String> = []
+        // Check existing files first. A conflicting vocabulary can be last in the manifest.
+        let pending = try Self.coreMLFiles.filter { file in
             try Task.checkCancellation()
             let target = destination.appendingPathComponent(file.path)
-            if isUsable(target) {
-                do {
-                    try Self.verify(target, sha256: file.sha256)
-                    completed += file.bytes
-                    continue
-                } catch is AudioInputError {
-                    try manager.removeItem(at: target)
-                }
+            guard manager.fileExists(atPath: target.path) else { return true }
+            if isUsable(target), try Configuration.sha256Hex(of: target) == file.sha256 {
+                completed += file.bytes
+                return false
             }
+            guard destination.standardizedFileURL == defaultDirectory.standardizedFileURL,
+                  try target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw AudioInputError("现有的 \(file.path) 无法使用。请移走该文件或选择其他目录后重试。")
+            }
+            replacements.insert(file.path)
+            return true
+        }
+        for file in pending {
+            try Task.checkCancellation()
             let offset = completed
             let downloaded = try await fetchFile(from: base.appendingPathComponent(file.path),
                                                  expectedBytes: file.bytes) { _, bytes in
@@ -154,39 +161,23 @@ enum LocalModel: String, CaseIterable {
         }
         await progress(nil, 0)
         try Task.checkCancellation()
-        try installFiles(from: staging, to: destination)
+        try installFiles(from: staging, to: destination, replacing: replacements)
     }
 
     private func fetchFile(from url: URL, expectedBytes: Int64, configuration: URLSessionConfiguration = .ephemeral,
                            progress: @escaping @Sendable (Double, Int64) -> Void) async throws -> URL {
-        let activeTask = OSAllocatedUnfairLock<URLSessionDownloadTask?>(initialState: nil)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { completion in
-                let delegate = ModelDownload(expectedBytes: expectedBytes, progress: progress, completion: completion)
-                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-                let task = session.downloadTask(with: url)
-                activeTask.withLock { active in
-                    active = task
-                    if Task.isCancelled { task.cancel() }
-                    else { task.resume() }
-                }
-            }
-        } onCancel: {
-            activeTask.withLock { $0?.cancel() }
-        }
+        try await URLSession.downloadFile(
+            request: URLRequest(url: url),
+            expectedBytes: expectedBytes,
+            configuration: configuration,
+            filenamePrefix: "asr-model-",
+            httpErrorMessage: { "模型下载失败（HTTP \($0)）。请重试。" },
+            progress: progress
+        )
     }
 
     private static func verify(_ file: URL, sha256: String) throws {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var sha = SHA256()
-        while try autoreleasepool(invoking: {
-            try Task.checkCancellation()
-            guard let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
-            sha.update(data: bytes)
-            return true
-        }) {}
-        guard sha.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else {
+        guard try Configuration.sha256Hex(of: file) == sha256 else {
             throw AudioInputError("模型校验失败。请重新下载。")
         }
     }
@@ -212,12 +203,20 @@ enum LocalModel: String, CaseIterable {
         try installFiles(from: staging, to: destination)
     }
 
-    private func installFiles(from staging: URL, to destination: URL) throws {
+    private func installFiles(from staging: URL, to destination: URL, replacing: Set<String> = []) throws {
         for name in files {
             let target = destination.appendingPathComponent(name)
+            let staged = staging.appendingPathComponent(name)
+            if replacing.contains(name) {
+                // Both paths are on the destination volume. A failed rename preserves the old file.
+                guard rename(staged.path, target.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                continue
+            }
             if isUsable(target) { continue }
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do { try FileManager.default.moveItem(at: staging.appendingPathComponent(name), to: target) }
+            do { try FileManager.default.moveItem(at: staged, to: target) }
             catch let error as CocoaError where error.code == .fileWriteFileExists {
                 if isUsable(target) { continue }
                 throw AudioInputError("现有的 \(name) 无法使用。请移走该文件或选择其他目录后重试。")
@@ -289,6 +288,16 @@ enum LocalModel: String, CaseIterable {
               try Data(contentsOf: unrelated) == existing else {
             throw AudioInputError("Model installation did not preserve existing files.")
         }
+        if self == .senseVoiceCoreML {
+            try installFiles(from: staging, to: directory, replacing: [files[0]])
+            do {
+                try installFiles(from: staging, to: directory, replacing: [files[0]])
+                throw AudioInputError("A missing staged model file must fail installation.")
+            } catch let error as POSIXError where error.code == .ENOENT {}
+            guard try Data(contentsOf: model) == Data("downloaded".utf8) else {
+                throw AudioInputError("Failed model repair removed the installed file.")
+            }
+        }
     }
 
     private static func checkVerify() async throws {
@@ -313,63 +322,6 @@ enum LocalModel: String, CaseIterable {
             try await cancelled.value
             throw AudioInputError("Model checksum verification ignored task cancellation.")
         } catch is CancellationError {
-        }
-    }
-
-    private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-        let expectedBytes: Int64
-        let progress: @Sendable (Double, Int64) -> Void
-        let completion: CheckedContinuation<URL, Error>
-        private let minProgressInterval: Duration = .milliseconds(50)
-        // URLSession delivers delegate callbacks on its serial delegate queue.
-        private var lastProgressTime: ContinuousClock.Instant?
-        private var result: Result<URL, Error>?
-
-        init(expectedBytes: Int64, progress: @escaping @Sendable (Double, Int64) -> Void, completion: CheckedContinuation<URL, Error>) {
-            self.expectedBytes = expectedBytes
-            self.progress = progress
-            self.completion = completion
-        }
-
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                        totalBytesExpectedToWrite: Int64) {
-            // Pinned download size also gives progress when the CDN omits Content-Length.
-            let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
-            let now = ContinuousClock.now
-            let isFirst = lastProgressTime == nil
-            let isComplete = totalBytesWritten >= expected
-            if !isFirst, !isComplete, let last = lastProgressTime, now - last < minProgressInterval {
-                return
-            }
-            lastProgressTime = now
-            progress(min(1, Double(totalBytesWritten) / Double(expected)), totalBytesWritten)
-        }
-
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didFinishDownloadingTo location: URL) {
-            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else {
-                result = .failure(AudioInputError("模型下载失败（HTTP \(status)）。请重试。"))
-                return
-            }
-            let manager = FileManager.default
-            let archive = manager.temporaryDirectory.appendingPathComponent("asr-model-\(UUID().uuidString)")
-            result = Result {
-                // URLSession removes its temporary file when this callback returns.
-                try manager.moveItem(at: location, to: archive)
-                return archive
-            }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            session.finishTasksAndInvalidate()
-            if let error {
-                if case .success(let archive) = result { try? FileManager.default.removeItem(at: archive) }
-                completion.resume(throwing: error)
-            } else {
-                completion.resume(with: result ?? .failure(URLError(.cannotCreateFile)))
-            }
         }
     }
 

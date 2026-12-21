@@ -226,8 +226,8 @@ enum AppInstaller {
     fi
 
     cleanup() {
-        if [ -d "$backup" ] && [ ! -e "$target" ]; then
-            /bin/mv "$backup" "$target" || true
+        if [ -d "$backup" ]; then
+            [ ! -e "$target" ] && /bin/mv "$backup" "$target" || return 1
         fi
         /bin/rm -rf "$staging_dir" || true
     }
@@ -240,11 +240,13 @@ enum AppInstaller {
         /bin/mv "$target" "$backup"
     fi
     /bin/mv "$staged" "$target"
-    /bin/rm -rf "$backup"
     /usr/bin/touch "$target" || true
-    if [ "$relaunch" = "1" ]; then
-        /usr/bin/open "$target"
+    if [ "$relaunch" = "1" ] && ! /usr/bin/open "$target"; then
+        /bin/mv "$target" "$staged"
+        exit 1
     fi
+    trap - EXIT
+    /bin/rm -rf "$staging_dir" || true
     """
 
     static func launchSwapAndRelaunch(_ prepared: PreparedAppUpdate,
@@ -279,7 +281,17 @@ enum AppInstaller {
                               expectedSHA256: String,
                               downloadsDirectory: URL? = nil) throws -> URL {
         let manager = FileManager.default
-        let safeName = URL(fileURLWithPath: suggestedFileName).lastPathComponent
+        let trimmedName = suggestedFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedName.hasSuffix("/"),
+              trimmedName != ".", trimmedName != ".." else {
+            throw AudioInputError("更新包文件名无效。")
+        }
+        let rawLast = trimmedName.split(separator: "/").last.map(String.init) ?? ""
+        let safeName = URL(fileURLWithPath: rawLast).lastPathComponent
+        guard !rawLast.isEmpty, rawLast != ".", rawLast != "..",
+              !safeName.isEmpty, safeName != ".", safeName != "..", safeName != "/" else {
+            throw AudioInputError("更新包文件名无效。")
+        }
         let baseDir = downloadsDirectory
             ?? manager.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? manager.temporaryDirectory

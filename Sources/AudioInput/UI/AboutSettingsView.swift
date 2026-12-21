@@ -298,6 +298,8 @@ final class AboutSettingsView: NSStackView {
 
     @objc private func toggleIncludePrereleases() {
         preferences.set(includePrereleases.state == .on, forKey: AppUpdateClient.includePrereleasesKey)
+        state = .idle
+        refreshUI()
     }
 
     @objc private func handlePrimaryAction() {
@@ -344,7 +346,7 @@ final class AboutSettingsView: NSStackView {
                     includePrereleases: includePre,
                     userAgentVersion: self?.appInfo.shortVersion
                 )
-                guard let self, self.activeTaskID == taskID, !Task.isCancelled else { return }
+                guard let self, self.activeTaskID == taskID else { return }
                 switch result {
                 case .updateAvailable(let release):
                     self.state = .available(release)
@@ -368,6 +370,24 @@ final class AboutSettingsView: NSStackView {
 
     private func cancelActiveTask() {
         activeTask?.cancel()
+        if case .checking = state {
+            activeTaskID = nil
+            activeTask = nil
+            state = .idle
+            refreshUI()
+        }
+    }
+
+    func checkUpdateCancellation() throws {
+        state = .checking
+        activeTaskID = UUID()
+        activeTask = Task {}
+        refreshUI()
+        handlePrimaryAction()
+        guard case .idle = state, activeTaskID == nil, activeTask == nil,
+              primaryActionButton.isEnabled, primaryActionButton.title == localized("检查更新"), progress.isHidden else {
+            throw AudioInputError("Cancelling an update check must immediately allow a new check.")
+        }
     }
 
     private func startUpdate(for release: UpdateRelease) {

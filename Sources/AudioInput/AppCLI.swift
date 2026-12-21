@@ -14,6 +14,17 @@ extension App {
             try DictionarySettingsView.selfCheck()
             return
         }
+        if arguments.count >= 2, arguments[1] == "--property-check" {
+            let iterations = arguments.count >= 3 ? (Int(arguments[2]) ?? 1000) : 1000
+            let seed = arguments.count >= 4 ? (UInt64(arguments[3]) ?? PropertyAndInvariantChecks.defaultSeed) : PropertyAndInvariantChecks.defaultSeed
+            try await PropertyAndInvariantChecks.runAll(iterations: max(1, iterations), seed: seed)
+            print("Property-based tests and exhaustive invariant verifiers passed (iterations=\(max(1, iterations)), seed=\(seed)).")
+            return
+        }
+        if arguments.count == 2, arguments[1] == "--benchmark" {
+            try await PropertyAndInvariantChecks.runBenchmarks()
+            return
+        }
         if arguments.count == 2, arguments[1] == "--self-check" {
             try InterfaceLanguage.selfCheck()
             print("Interface language preferences and resources check passed.")
@@ -127,6 +138,8 @@ extension App {
             try await AppUpdateClient.selfCheck()
             try AppInstaller.selfCheck()
             print("App version, update check, checksum, and installer checks passed.")
+            try await PropertyAndInvariantChecks.runAll(iterations: 100)
+            print("Property-based tests and exhaustive invariant verifiers passed.")
             return
         }
         if arguments.count == 4, arguments[1] == "--verify-coreml" {

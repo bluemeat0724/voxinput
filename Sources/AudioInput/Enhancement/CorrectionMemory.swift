@@ -6,21 +6,16 @@ enum CorrectionMemory {
     private static let file = Configuration.profileDirectory.appendingPathComponent("correction-memory.txt")
 
     static func load(from file: URL = Self.file) throws -> String {
-        do {
-            let reader = try FileHandle(forReadingFrom: file)
-            defer { try? reader.close() }
-            let data = try reader.read(upToCount: limit + 1) ?? Data()
-            guard data.count <= limit, let content = String(data: data, encoding: .utf8) else {
-                throw AudioInputError("Memory 超过 8 KiB 或不是 UTF-8 文本。")
-            }
-            return content
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return ""
-        } catch let error as AudioInputError {
-            throw error
-        } catch {
-            throw AudioInputError("无法读取 Memory。请检查配置文件后重新打开设置。")
+        guard let data = try Configuration.readBoundedData(
+            at: file,
+            limit: limit,
+            oversizedMessage: "Memory 超过 8 KiB 或不是 UTF-8 文本。",
+            readErrorMessage: "无法读取 Memory。请检查配置文件后重新打开设置。"
+        ) else { return "" }
+        guard let content = String(data: data, encoding: .utf8) else {
+            throw AudioInputError("Memory 超过 8 KiB 或不是 UTF-8 文本。")
         }
+        return content
     }
 
     static func save(_ content: String, to file: URL = Self.file) throws -> String {

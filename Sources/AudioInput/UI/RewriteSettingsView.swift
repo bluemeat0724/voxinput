@@ -186,10 +186,10 @@ final class RewriteSettingsView: NSStackView, NSTextFieldDelegate, NSTextViewDel
         editable: Bool
     ) {
         self.editable = editable
+        let providersChanged = self.providers != providers || self.fallbackProviderID != correctionProviderID
+            || self.providersError != providersError || self.settings.providerID != settings.providerID
         self.settings = settings
         self.shortcutError = shortcutError
-        let providersChanged = self.providers != providers || self.fallbackProviderID != correctionProviderID
-            || self.providersError != providersError
         self.providers = providers
         self.fallbackProviderID = correctionProviderID
         self.providersError = providersError
@@ -204,9 +204,7 @@ final class RewriteSettingsView: NSStackView, NSTextFieldDelegate, NSTextViewDel
             self.templatesError = templatesError
             refreshTemplates()
         }
-        if providersChanged {
-            refreshProviders()
-        }
+        if providersChanged { refreshProviders() }
         refreshTopSettings()
         refreshControls()
     }
@@ -444,8 +442,24 @@ final class RewriteSettingsView: NSStackView, NSTextFieldDelegate, NSTextViewDel
                 selectedIndex = providerPicker.numberOfItems - 1
             }
         }
+        if let missing = settings.providerID, selectedIndex == 0 {
+            providerPicker.addChoice(localized("服务商待配置"), value: missing)
+            selectedIndex = providerPicker.numberOfItems - 1
+        }
         providerPicker.selectItem(at: selectedIndex)
-        refreshProviderStatus()
+    }
+
+    func checkMissingProvider() throws {
+        let removed = UUID()
+        let fallback = CorrectionProvider(kind: .deepSeek, name: "Fixture",
+                                          baseURL: CorrectionProvider.Kind.deepSeek.defaultBaseURL, key: "fixture")
+        update(settings: RewriteSettings(providerID: removed), templates: RewriteTemplate.defaults,
+               templatesError: nil, shortcutError: nil, providers: [fallback], correctionProviderID: fallback.id,
+               providersError: nil, editable: true)
+        guard providerPicker.selectedItem?.representedObject as? UUID == removed,
+              providerPicker.isEnabled, !testRewrite.isEnabled else {
+            throw AudioInputError("A removed rewrite provider must remain unconfigured until a new choice is made.")
+        }
     }
 
     private func refreshProviderStatus() {

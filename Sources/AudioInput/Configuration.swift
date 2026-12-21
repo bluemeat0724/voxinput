@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -28,13 +29,9 @@ struct Configuration {
         static func isOfficialQwenHost(_ host: String, isPlan: Bool) -> Bool {
             let host = host.lowercased()
             let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-            let validLabel: (Substring) -> Bool = { label in
-                !label.isEmpty && label.first != "-" && label.last != "-"
-                    && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
-            }
             let workspace = labels.count == 5
                 && labels.suffix(3).elementsEqual(["maas", "aliyuncs", "com"])
-                && validLabel(labels[0]) && validLabel(labels[1])
+                && Configuration.isValidDNSLabel(labels[0]) && Configuration.isValidDNSLabel(labels[1])
             if isPlan {
                 return host == Self.planHost || (workspace && labels[0] == "token-plan")
             }
@@ -55,6 +52,46 @@ struct Configuration {
     static let profileDirectory = dataDirectory.appendingPathComponent("profiles", isDirectory: true)
     static let defaultHotKey = "ctrl+opt+space"
     static let geminiBaseURL = "https://generativelanguage.googleapis.com/v1beta"
+
+    static func isValidAPIKey(_ key: String) -> Bool {
+        !key.isEmpty && key.utf8.allSatisfy { (33...126).contains($0) }
+    }
+
+    static func isValidDNSLabel(_ label: Substring) -> Bool {
+        !label.isEmpty && label.first != "-" && label.last != "-"
+            && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+    }
+
+    static func readBoundedData(
+        at file: URL, limit: Int, oversizedMessage: InterfaceText, readErrorMessage: InterfaceText
+    ) throws -> Data? {
+        do {
+            let reader = try FileHandle(forReadingFrom: file)
+            defer { try? reader.close() }
+            let data = try reader.read(upToCount: limit + 1) ?? Data()
+            guard data.count <= limit else { throw AudioInputError(oversizedMessage) }
+            return data
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        } catch let error as AudioInputError {
+            throw error
+        } catch {
+            throw AudioInputError(readErrorMessage)
+        }
+    }
+
+    static func sha256Hex(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var sha = SHA256()
+        while try autoreleasepool(invoking: {
+            try Task.checkCancellation()
+            guard let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
+            sha.update(data: bytes)
+            return true
+        }) {}
+        return sha.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
     static func saveProfile(_ data: Data, at destination: URL) throws {
         let files = FileManager.default
@@ -193,22 +230,20 @@ struct CloudProfile: Codable {
     static let fileLimit = 16 * 1024
 
     static func load(_ source: Configuration.Source, in directory: URL = Self.directory) throws -> Self? {
-        do {
-            let reader = try FileHandle(forReadingFrom: directory.appendingPathComponent(source.rawValue + ".json"))
-            defer { try? reader.close() }
-            let data = try reader.read(upToCount: fileLimit + 1) ?? Data()
-            guard data.count <= fileLimit else {
-                throw AudioInputError("\(source.title)配置文件超过大小上限。请在设置的「模型服务」中重新保存。")
-            }
-            return try JSONDecoder().decode(Self.self, from: data)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+        guard let data = try Configuration.readBoundedData(
+            at: directory.appendingPathComponent(source.rawValue + ".json"),
+            limit: fileLimit,
+            oversizedMessage: "\(source.title)配置文件超过大小上限。请在设置的「模型服务」中重新保存。",
+            readErrorMessage: "无法读取\(source.title)配置。请在设置的「模型服务」中重新保存。"
+        ) else {
             guard directory == Self.directory else { return nil }
             // Existing installations can copy their previous profile on first use.
             guard let profile = legacyProfile(source) else { return nil }
             try profile.save(source, in: directory)
             return profile
-        } catch let error as AudioInputError {
-            throw error
+        }
+        do {
+            return try JSONDecoder().decode(Self.self, from: data)
         } catch {
             throw AudioInputError("无法读取\(source.title)配置。请在设置的「模型服务」中重新保存。")
         }

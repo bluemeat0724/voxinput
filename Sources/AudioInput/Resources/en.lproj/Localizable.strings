@@ -276,6 +276,7 @@
 "空闲" = "Idle";
 "正在录音" = "Recording";
 "正在准备模型" = "Preparing Model";
+"首次编译本地模型，请稍候" = "Compiling local model for first use…";
 "正在识别 · %@" = "Recognizing · %@";
 "正在识别" = "Recognizing";
 "正在云端重识别" = "Re-transcribing in the Cloud";
@@ -310,6 +311,10 @@
 "按一下开始／结束" = "Press to Start or Stop";
 "按住说话" = "Hold to Speak";
 "快捷键触发" = "Shortcut Behavior";
+"末尾句号" = "Trailing Period";
+"保留" = "Keep";
+"仅单句时移除" = "Remove for Single Sentences";
+"始终移除" = "Always Remove";
 "界面语言" = "Interface Language";
 "轻微边缘光效" = "Subtle edge glow";
 "只在录音开始或结束时显示一次低透明边缘光晕，不会全屏闪烁。系统开启“减少动态效果”时会自动跳过。" = "Shows a brief, subtle glow at the screen edges when recording starts or stops. Follows the Reduce Motion setting.";

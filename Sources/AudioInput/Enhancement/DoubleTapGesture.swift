@@ -7,7 +7,11 @@ struct DoubleTapGesture {
     private var lastTapAt: TimeInterval?
 
     mutating func registerTap(at now: TimeInterval, holdDuration: TimeInterval? = nil) -> Bool {
-        if let holdDuration, holdDuration < 0 || holdDuration > Self.maxHoldSeconds {
+        guard now.isFinite else {
+            lastTapAt = nil
+            return false
+        }
+        if let holdDuration, !holdDuration.isFinite || holdDuration < 0 || holdDuration > Self.maxHoldSeconds {
             lastTapAt = nil
             return false
         }

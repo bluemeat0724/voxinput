@@ -28,6 +28,7 @@ final class StatusMenu: NSObject {
     private let changeRewriteShortcut: (String) throws -> Void
     private let selectRewriteTemplate: (UUID) -> Void
     private let startRefine: () -> Void
+    private let clearTranscript: () -> Void
     private let refine = NSMenuItem(localizedTitle: "增强上次听写", action: #selector(refineLast), keyEquivalent: "")
     private let rewriteMenu = NSMenuItem(localizedTitle: "改写模板", action: nil, keyEquivalent: "")
     private let rewriteSubmenu = NSMenu()
@@ -52,7 +53,8 @@ final class StatusMenu: NSObject {
          changeShortcut: @escaping (String) throws -> Void,
          changeRewriteShortcut: @escaping (String) throws -> Void,
          selectRewriteTemplate: @escaping (UUID) -> Void,
-         startRefine: @escaping () -> Void) {
+         startRefine: @escaping () -> Void,
+         clearTranscript: @escaping () -> Void) {
         self.selectSource = selectSource
         self.editRecognition = editRecognition
         self.openRewrite = openRewrite
@@ -60,6 +62,7 @@ final class StatusMenu: NSObject {
         self.changeRewriteShortcut = changeRewriteShortcut
         self.selectRewriteTemplate = selectRewriteTemplate
         self.startRefine = startRefine
+        self.clearTranscript = clearTranscript
         super.init()
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -236,6 +239,9 @@ final class StatusMenu: NSObject {
         lastTranscriptLabel.setText("")
         lastTranscriptLabel.toolTip = nil
         lastTranscriptLabel.setAccessibilityValue(nil)
+        notice = nil
+        enhancementIssue = nil
+        clearTranscript()
     }
 
     @objc private func useSource(_ item: NSMenuItem) {

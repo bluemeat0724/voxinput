@@ -36,8 +36,7 @@ enum InsertionConfirmation {
         let expectedRange: NSRange
         let prefixRange: NSRange
         let expectedPrefix: String
-        let duplicatedValue: String?
-        let duplicatedRange: NSRange?
+        let expectedValueIfAmbiguous: String?
         let doubledInserted: String?
         let doubledRange: NSRange?
 
@@ -55,11 +54,16 @@ enum InsertionConfirmation {
             let doubled = (allowPlaceholderReset && !inserted.isEmpty) ? inserted + inserted : nil
             self.doubledInserted = doubled
             self.doubledRange = doubled.map { NSRange(location: 0, length: InsertionSafety.utf16Length($0)) }
-            let duplicated = inserted.isEmpty ? nil : InsertionSafety.applyingInsertion(
-                to: valueBefore, selection: selection, inserted: inserted + inserted
-            )?.value
-            self.duplicatedValue = duplicated
-            self.duplicatedRange = duplicated.map { NSRange(location: 0, length: InsertionSafety.utf16Length($0)) }
+            // Existing matching text at either edge makes a range-only readback ambiguous.
+            let suffix = NSRange(location: NSMaxRange(selection), length: insertedLength)
+            if InsertionSafety.canReplace(original: inserted, in: valueBefore, range: expectedRange)
+                || (selection.length > 0 && InsertionSafety.canReplace(original: inserted, in: valueBefore, range: suffix)) {
+                expectedValueIfAmbiguous = InsertionSafety.applyingInsertion(
+                    to: valueBefore, selection: selection, inserted: inserted
+                )?.value
+            } else {
+                expectedValueIfAmbiguous = nil
+            }
         }
     }
 
@@ -84,17 +88,18 @@ enum InsertionConfirmation {
         if !sample.sameTarget { return .focusChanged }
         guard let baseline else { return .unreadable }
         guard let value = sample.value else { return .unreadable }
-        if let duplicated = baseline.duplicatedValue, let range = baseline.duplicatedRange,
-           InsertionSafety.canReplace(original: duplicated, in: value, range: range) {
-            return .diverged
-        }
+        if value == baseline.valueBefore { return .unchanged }
         if let doubled = baseline.doubledInserted, let range = baseline.doubledRange,
            InsertionSafety.canReplace(original: doubled, in: value, range: range) {
             return .diverged
         }
-        if value == baseline.valueBefore { return .unchanged }
+        if let expected = baseline.expectedValueIfAmbiguous, value != expected { return .diverged }
         let prefixMatches = InsertionSafety.text(in: value, range: baseline.prefixRange) == baseline.expectedPrefix
         if prefixMatches, InsertionSafety.canReplace(original: inserted, in: value, range: baseline.expectedRange) {
+            let next = NSRange(location: NSMaxRange(baseline.expectedRange), length: baseline.expectedRange.length)
+            if baseline.expectedValueIfAmbiguous == nil, InsertionSafety.canReplace(original: inserted, in: value, range: next) {
+                return .diverged
+            }
             return .confirmed(baseline.expectedRange)
         }
         // Rich-text editors (such as Quill's CSS ::before placeholder) can expose
@@ -231,6 +236,13 @@ enum InsertionConfirmation {
                     sample: Sample(sameTarget: true, value: before)),
             .unchanged, "Existing text matching the inserted string at the caret must not confirm an unapplied paste."
         )
+        for length in [0, 2] {
+            try expect(
+                observe(inserted: "你好", valueBefore: before, selection: NSRange(location: 0, length: length),
+                        sample: Sample(sameTarget: true, value: before + "！")),
+                .diverged, "An edit elsewhere must not authorize replacing an existing matching phrase."
+            )
+        }
         try expect(
             observe(inserted: "你好", valueBefore: before, selection: NSRange(location: 0, length: 0),
                     sample: Sample(sameTarget: true, value: "你好" + before)),

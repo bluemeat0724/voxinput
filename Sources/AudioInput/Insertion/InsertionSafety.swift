@@ -20,10 +20,13 @@ enum InsertionOutcome {
     case unverified(InsertionUnverifiedReason)
 }
 
-struct InsertionCredential {
+struct InsertionTarget {
     let pid: pid_t
-    let focus: AXUIElement
     let field: AXUIElement
+}
+
+struct InsertionCredential {
+    let target: InsertionTarget
     let transcript: String
     let utf16Range: NSRange
 }
@@ -153,7 +156,7 @@ enum InsertionSafety {
         let path: ReplacementWritePath = directedPaste ? .directedPaste : .axSelectedText
         let trimmed = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
         let paste = directedPaste ? target.pasteSelectedText : nil
-        guard !isCancelled(), !trimmed.isEmpty, !original.isEmpty, !directedPaste || paste != nil else {
+        guard !isCancelled(), !trimmed.isEmpty, !original.isEmpty, trimmed != original, !directedPaste || paste != nil else {
             return ReplacementResult(outcome: .failed(.notSafe), path: path)
         }
         guard target.sameTarget() else {
@@ -322,7 +325,7 @@ enum InsertionSafety {
         fallbackReason: String?, previousSelection: NSRange?, operatedRange: NSRange,
         valueBefore: String, target: ReplacementTarget
     ) -> ReplacementResult {
-        let outcome = concludeReplacement(conclusion, paste: paste, target: target)
+        let outcome = concludeReplacement(conclusion, paste: paste, operatedRange: operatedRange, target: target)
         if case .failed(.unverified) = outcome {
             _ = restoreOperationSelection(
                 previous: previousSelection, operatedRange: operatedRange,
@@ -338,12 +341,13 @@ enum InsertionSafety {
     /// A write that already happened is confirmed only when the expected range
     /// can be read back. Caret collapse is separate and does not un-confirm text.
     private static func concludeReplacement(
-        _ conclusion: InsertionConfirmation.Conclusion, paste: Bool, target: ReplacementTarget
+        _ conclusion: InsertionConfirmation.Conclusion, paste: Bool, operatedRange: NSRange, target: ReplacementTarget
     ) -> ReplacementOutcome {
         switch conclusion {
         case .confirmed(let updatedRange):
             let caret = NSRange(location: NSMaxRange(updatedRange), length: 0)
-            if target.sameTarget(), target.setSelection(caret) {
+            if target.sameTarget(), let current = target.currentSelection(),
+               current == caret || ((current == operatedRange || current == updatedRange) && target.setSelection(caret)) {
                 return paste ? .replacedByPaste : .replaced
             }
             return paste ? .replacedByPasteCursorUncollapsed : .replacedCursorUncollapsed

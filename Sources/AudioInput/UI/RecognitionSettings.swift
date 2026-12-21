@@ -147,6 +147,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
     private var selectOnSave: Source?
     private var cloudDrafts: [Source: CloudProfile] = [:]
     private var testTask: Task<Void, Never>?
+    private var editable = true
     private var downloadTask: Task<Void, Never>?
     private var downloadID: UUID?
     private var downloadMessage: InterfaceText?
@@ -574,6 +575,11 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
                 correctionProfilesError: InterfaceText?, dictionaryEntries: [DictionaryEntry],
                 dictionaryError: InterfaceText?, memory: String, memoryError: InterfaceText?, editable: Bool) {
         activeSource = source
+        if self.editable != editable {
+            self.editable = editable
+            if !editable, self.source == .local, testTask != nil { cancelTest() }
+            localTest.isEnabled = editable && !localTest.isHidden && testTask == nil
+        }
         activeSourceLabel.setText("当前识别来源  \(source.titleText)")
         let refreshASR = self.enhancement.cloudASRSource != enhancement.cloudASRSource || self.cloudSources != cloudSources
         let refreshCorrection = self.enhancement.correctionProviderID != enhancement.correctionProviderID
@@ -814,7 +820,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         guard testTask == nil else { return }
         let testingLocally = source == .local
         if testingLocally {
-            guard downloadTask == nil, model.isInstalled(in: modelDirectory) else { return }
+            guard editable, downloadTask == nil, model.isInstalled(in: modelDirectory) else { return }
         }
         let feedback = testingLocally ? localTestMessage : message
         feedback.isHidden = false
@@ -993,7 +999,7 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         chooseDirectory.isEnabled = modelPicker.isEnabled
         resetDirectory.isEnabled = chooseDirectory.isEnabled && modelDirectory != model.defaultDirectory
         localTest.isHidden = !installed || downloading
-        localTest.isEnabled = installed && !downloading && testTask == nil
+        localTest.isEnabled = editable && installed && !downloading && testTask == nil
         progress.isHidden = !downloading
         progress.isIndeterminate = downloading && verifyingDownload
         if progress.isIndeterminate { progress.startAnimation(nil) }
@@ -1052,6 +1058,8 @@ final class RecognitionSettings: NSWindowController, NSWindowDelegate, NSTableVi
         guard let window = settings.window, let content = window.contentView else {
             throw AudioInputError("Could not open the settings layout fixture.")
         }
+        try settings.rewriteSettings.checkMissingProvider()
+        try settings.aboutSettings.checkUpdateCancellation()
         window.setContentSize(window.contentMinSize)
         var clipped: [String] = []
         func check(_ view: NSView, width: CGFloat) {

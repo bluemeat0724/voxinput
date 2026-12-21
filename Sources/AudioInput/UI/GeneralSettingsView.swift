@@ -15,6 +15,7 @@ final class GeneralSettingsView: NSStackView {
     private let shortcutLabel = NSTextField(labelWithString: "")
     private let editShortcut = NSButton(localizedTitle: "修改快捷键…", target: nil, action: nil)
     private let modePicker = NSPopUpButton()
+    private let periodPicker = NSPopUpButton()
     private let languagePicker = NSPopUpButton()
     private let glow = NSButton(localizedCheckbox: "使用轻微边缘光效提示录音开始和结束", target: nil, action: nil)
 
@@ -106,6 +107,21 @@ final class GeneralSettingsView: NSStackView {
         modePicker.action = #selector(changeHotKeyMode)
         modePicker.setLocalizedAccessibilityLabel("快捷键触发")
 
+        let period = TrailingPeriod.load(from: preferences)
+        for option in TrailingPeriod.allCases {
+            let title: InterfaceText = switch option {
+            case .keep: "保留"
+            case .singleSentence: "仅单句时移除"
+            case .alwaysRemove: "始终移除"
+            }
+            let item = periodPicker.addLocalizedItem(title)
+            item.representedObject = option
+            if option == period { periodPicker.select(item) }
+        }
+        periodPicker.target = self
+        periodPicker.action = #selector(changePeriod)
+        periodPicker.setLocalizedAccessibilityLabel("末尾句号")
+
         for language in InterfaceLanguage.allCases {
             languagePicker.addLocalizedItem(language.name).representedObject = language
         }
@@ -159,6 +175,10 @@ final class GeneralSettingsView: NSStackView {
         modeRow.spacing = 10
         modeRow.alignment = .firstBaseline
 
+        let periodRow = NSStackView(views: [NSTextField(localizedLabel: "末尾句号"), periodPicker])
+        periodRow.spacing = 10
+        periodRow.alignment = .firstBaseline
+
         let languageRow = NSStackView(views: [NSTextField(localizedLabel: "界面语言"), languagePicker])
         languageRow.spacing = 10
         languageRow.alignment = .firstBaseline
@@ -192,7 +212,7 @@ final class GeneralSettingsView: NSStackView {
         let rewriteBlock = Self.makeFeatureBlock(row: rewriteRow, summary: rewriteSummary)
 
         for view in [
-            sourceRow, sourceError, shortcutRow, modeRow, languageRow, glow,
+            sourceRow, sourceError, shortcutRow, modeRow, periodRow, languageRow, glow,
             separator, quickHeading, rerecognitionBlock, correctionBlock, rewriteBlock,
         ] {
             addArrangedSubview(view)
@@ -247,6 +267,7 @@ final class GeneralSettingsView: NSStackView {
         shortcutLabel.setLocalizedAccessibilityLabel("当前快捷键，\(HotKey.displayName(shortcut, spoken: true))")
         editShortcut.isEnabled = editable
         modePicker.isEnabled = editable
+        periodPicker.isEnabled = editable
 
         enableRerecognition.state = enhancement.cloudASREnabled ? .on : .off
         enableRerecognition.isEnabled = editable
@@ -316,6 +337,10 @@ final class GeneralSettingsView: NSStackView {
     @objc private func clickOpenServices() { onOpenServices() }
     @objc private func clickEditShortcut() { onEditShortcut() }
     @objc private func changeHotKeyMode() { onModeChange(selectedMode) }
+    @objc private func changePeriod() {
+        guard let period = periodPicker.selectedItem?.representedObject as? TrailingPeriod else { return }
+        preferences.set(period.rawValue, forKey: TrailingPeriod.key)
+    }
     @objc private func changeLanguage() {
         guard let language = languagePicker.selectedItem?.representedObject as? InterfaceLanguage,
               language != InterfaceLanguage.load(from: preferences) else { return }

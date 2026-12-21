@@ -84,6 +84,7 @@ actor LocalRecognizer {
     private var model: Model?
     private let coreML: SenseVoiceCoreML
     private var preparation: Task<Void, Never>?
+    private var activePredictions = 0
     private var coreMLPrepared = false
     private let fallbackDirectory: URL
     private var coreMLFailed = false
@@ -101,6 +102,41 @@ actor LocalRecognizer {
     func needsPreparation() -> Bool {
         if preparation != nil { return true }
         return kind == .senseVoiceCoreML && !coreMLPrepared && !coreMLFailed && kind.isInstalled(in: directory)
+    }
+
+    var hasONNXFallback: Bool {
+        kind == .senseVoiceCoreML && LocalModel.senseVoice.isInstalled(in: fallbackDirectory)
+    }
+
+    /// Waits for an in-flight Core ML preparation while allowing the caller to cancel
+    /// immediately (for example via Esc) without aborting the background compilation.
+    func waitForPreparation() async throws {
+        try Task.checkCancellation()
+        guard let task = prepare() else { return }
+        try await Self.awaitCancellably(task)
+    }
+
+    /// Returns false only on timeout. The caller owns cancellation and the task's result.
+    @discardableResult
+    static func awaitCancellably<T, E>(_ task: Task<T, E>, timeout: Duration? = nil) async throws -> Bool {
+        try Task.checkCancellation()
+        // A task group would wait for synchronous Core ML compilation even after cancellation.
+        let (completion, signal) = AsyncStream<Void>.makeStream()
+        Task {
+            _ = await task.result
+            signal.yield(())
+        }
+        let timer = timeout.map { delay in
+            Task {
+                try await Task.sleep(for: delay)
+                signal.finish()
+            }
+        }
+        defer { timer?.cancel() }
+        var events = completion.makeAsyncIterator()
+        let finished = await events.next() != nil
+        try Task.checkCancellation()
+        return finished
     }
 
     @discardableResult
@@ -130,40 +166,48 @@ actor LocalRecognizer {
     func recognize(_ samples: [Float], useITN: Bool = true) async throws -> String {
         try Task.checkCancellation()
         guard !samples.isEmpty else { throw AudioInputError("No audio to recognize.") }
-        if kind == .senseVoiceCoreML {
-            var fallbackInstalled: Bool?
-            if #available(macOS 14, *), !coreMLFailed, coreMLPrepared || kind.isInstalled(in: directory) {
-                let deferToFallback = preparation != nil && {
-                    let installed = LocalModel.senseVoice.isInstalled(in: fallbackDirectory)
-                    fallbackInstalled = installed
-                    return installed
-                }()
-                if !deferToFallback {
-                    do {
-                        let text = try await coreML.recognize(samples, useITN: useITN)
-                        try Task.checkCancellation()
-                        coreMLPrepared = true
-                        lastModel = .senseVoiceCoreML
-                        return text
-                    } catch {
-                        try Task.checkCancellation()
-                        let hasFallback = fallbackInstalled ?? LocalModel.senseVoice.isInstalled(in: fallbackDirectory)
-                        fallbackInstalled = hasFallback
-                        guard hasFallback else { throw error }
-                        coreMLFailed = true
-                        log.error("Core ML failed, using SenseVoice ONNX: \(error.localizedDescription, privacy: .public)")
-                    }
+        guard kind == .senseVoiceCoreML else {
+            return try recognizeONNX(samples, kind: kind, directory: directory, useITN: kind.supportsITN && useITN)
+        }
+        let busy = preparation != nil || activePredictions > 0
+        if #available(macOS 14, *), !coreMLFailed, coreMLPrepared || kind.isInstalled(in: directory),
+           !busy || !hasONNXFallback {
+            // A timed-out prediction can still occupy the Core ML actor until compilation finishes.
+            activePredictions += 1
+            let prediction = Task {
+                defer { activePredictions -= 1 }
+                return try await coreML.recognize(samples, useITN: useITN)
+            }
+            defer { prediction.cancel() }
+            let finished = try await Self.awaitCancellably(prediction, timeout: .seconds(1))
+            if !finished, hasONNXFallback {
+                log.notice("Core ML prediction exceeded 1 s, trying SenseVoice ONNX.")
+                do {
+                    return try recognizeONNX(samples, kind: .senseVoice, directory: fallbackDirectory, useITN: useITN)
+                } catch {
+                    try Task.checkCancellation()
+                    log.error("SenseVoice ONNX fallback failed, waiting for Core ML.")
                 }
             }
-            guard fallbackInstalled ?? LocalModel.senseVoice.isInstalled(in: fallbackDirectory) else {
-                throw AudioInputError("请在「模型服务」中下载 SenseVoice Core ML 或 SenseVoice ONNX。")
+            if !finished { try await Self.awaitCancellably(prediction) }
+            do {
+                let text = try await prediction.value
+                try Task.checkCancellation()
+                coreMLPrepared = true
+                lastModel = .senseVoiceCoreML
+                return text
+            } catch {
+                try Task.checkCancellation()
+                guard finished, hasONNXFallback else { throw error }
+                coreMLFailed = true
+                log.error("Core ML failed, using SenseVoice ONNX: \(error.localizedDescription, privacy: .public)")
             }
-            if lastModel != .senseVoice {
-                log.info("Using SenseVoice ONNX fallback.")
-            }
-            return try recognizeONNX(samples, kind: .senseVoice, directory: fallbackDirectory, useITN: useITN)
         }
-        return try recognizeONNX(samples, kind: kind, directory: directory, useITN: kind.supportsITN && useITN)
+        guard hasONNXFallback else {
+            throw AudioInputError("请在「模型服务」中下载 SenseVoice Core ML 或 SenseVoice ONNX。")
+        }
+        if lastModel != .senseVoice { log.info("Using SenseVoice ONNX fallback.") }
+        return try recognizeONNX(samples, kind: .senseVoice, directory: fallbackDirectory, useITN: useITN)
     }
 
     private func recognizeONNX(_ samples: [Float], kind: LocalModel, directory: URL, useITN: Bool) throws -> String {

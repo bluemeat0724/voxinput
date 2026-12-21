@@ -1,4 +1,38 @@
 import Foundation
+import NaturalLanguage
+
+enum TrailingPeriod: String, CaseIterable {
+    case keep, singleSentence, alwaysRemove
+
+    static let key = "trailingPeriod"
+
+    static func load(from preferences: UserDefaults) -> Self {
+        preferences.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .singleSentence
+    }
+
+    func apply(to text: String) -> String {
+        guard self != .keep, let end = text.lastIndex(where: { !$0.isWhitespace }),
+              text[end] == "。" || text[end] == "." else { return text }
+        let body = text[..<end]
+        guard let last = body.last, !last.isWhitespace, !"。.…".contains(last) else { return text }
+        if text[end] == ".", text[...end].contains(/(?:^|[^A-Za-z])(?:[A-Za-z]\.){2,}$/) { return text }
+
+        if self == .singleSentence {
+            guard !body.contains(where: { $0.isNewline || "。！？!?".contains($0) }) else { return text }
+            if body.contains(".") {
+                // ASR may start the next sentence in lowercase. Capitalize only the tokenizer input.
+                let sample = text[...end].capitalized
+                let tokenizer = NLTokenizer(unit: .sentence)
+                tokenizer.setLanguage(.english)
+                tokenizer.string = sample
+                guard tokenizer.tokenRange(at: sample.startIndex).upperBound == sample.endIndex else { return text }
+            }
+        }
+        var result = text
+        result.remove(at: end)
+        return result
+    }
+}
 
 @MainActor
 final class DictationController {
@@ -6,6 +40,7 @@ final class DictationController {
 
     private let recorder = AudioRecorder()
     var recognize: ([Float]) async throws -> String
+    var formatTranscript: (String) -> String = { $0 }
     private let insert: (String) async throws -> InsertionOutcome
     private let sleep: (Duration) async throws -> Void
     private var timeout: Task<Void, Never>?
@@ -116,9 +151,10 @@ final class DictationController {
             do {
                 try Task.checkCancellation()
                 guard workID == currentWork else { return }
-                let text = try await recognize(samples)
+                let transcript = try await recognize(samples)
                 try Task.checkCancellation()
                 guard workID == currentWork else { return }
+                let text = formatTranscript(transcript)
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 transcriptChanged?(text)
                 state = .writing
@@ -143,7 +179,9 @@ final class DictationController {
         run: @escaping @MainActor () async throws -> SupplementRecognition.Result,
         apply: @escaping @MainActor (SupplementRecognition.Result) async -> Void
     ) -> Task<Void, Never>? {
-        runTransform(state: .refining, run: run, apply: apply)
+        runTransform(state: .refining, run: run) { result in
+            await apply(.init(text: result.text.map(self.formatTranscript), failures: result.failures))
+        }
     }
 
     func rewrite<T>(
@@ -188,6 +226,39 @@ final class DictationController {
     }
 
     static func selfCheck() async throws {
+        do {
+            let suite = "VoxInput.TrailingPeriod.\(UUID().uuidString)"
+            guard let preferences = UserDefaults(suiteName: suite) else {
+                throw AudioInputError("Could not create temporary dictation preferences.")
+            }
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let period = TrailingPeriod.load(from: preferences)
+            let unchanged = ["好。明天见。", "怎么办？我不知道。", "第一行\n第二行。", "好吗？", "好！",
+                             "稍等……", "Wait...", "Hello. Goodbye.", "hello. world.", "I'm in the U.S.", "。"]
+            guard period == .singleSentence, unchanged.allSatisfy({ period.apply(to: $0) == $0 }),
+                  period.apply(to: "Ask Dr. Smith.") == "Ask Dr. Smith",
+                  period.apply(to: "打开 example.com。") == "打开 example.com",
+                  TrailingPeriod.keep.apply(to: "好的。") == "好的。",
+                  TrailingPeriod.alwaysRemove.apply(to: "好。明天见。") == "好。明天见" else {
+                throw AudioInputError("Trailing period handling changed sentence boundaries or punctuation.")
+            }
+
+            var outputs: [String] = []
+            let controller = DictationController(recognize: { _ in "好的，用 Swift 6.0。" }, insert: {
+                outputs.append($0)
+                return .copiedToClipboard
+            })
+            controller.formatTranscript = period.apply
+            controller.completed = { _, text, _ in outputs.append(text) }
+            await controller.transcribe([1])?.value
+            await controller.refine(run: { .init(text: "好的，用 Swift 6.0。", failures: []) }) { result in
+                if let text = result.text { outputs.append(text) }
+            }?.value
+            guard outputs == Array(repeating: "好的，用 Swift 6.0", count: 3) else {
+                throw AudioInputError("Insertion, recorded text and enhancement must agree on the trailing period.")
+            }
+        }
+
         // 1. Direct task cancellation before recognition must not invoke recognizer or stick in .recognizing.
         do {
             var recognized = 0

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct QwenRecognizer {
     static let defaultModel = "qwen-audio-3.0-asr-flash"
@@ -18,8 +19,7 @@ struct QwenRecognizer {
     init(source: Configuration.Source, profile: CloudProfile, model: String = Self.defaultModel,
          session: URLSession? = nil) throws {
         let key = profile.key
-        guard !key.isEmpty,
-              key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+        guard Configuration.isValidAPIKey(key) else {
             throw AudioInputError("请输入有效的千问 API Key。")
         }
         guard (source == .plan || source == .payAsYouGo), (source == .plan) == key.hasPrefix("sk-sp-") else {
@@ -112,13 +112,93 @@ struct QwenRecognizer {
     }
 }
 
-final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    static let shared = NoRedirect()
+private final class BoundedBytesDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let oversizedMessage: InterfaceText
+    private let invalidResponseMessage: InterfaceText
+    private let validateStatus: ((HTTPURLResponse) throws -> Void)?
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var httpResponse: HTTPURLResponse?
+    private var collected = Data()
+    private var rejectedError: Error?
+
+    init(limit: Int,
+         oversizedMessage: InterfaceText,
+         invalidResponseMessage: InterfaceText,
+         validateStatus: ((HTTPURLResponse) throws -> Void)?,
+         continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+        self.limit = limit
+        self.oversizedMessage = oversizedMessage
+        self.invalidResponseMessage = invalidResponseMessage
+        self.validateStatus = validateStatus
+        self.continuation = continuation
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            fail(AudioInputError(invalidResponseMessage), task: dataTask)
+            completionHandler(.cancel)
+            return
+        }
+        do {
+            try validateStatus?(http)
+        } catch {
+            fail(error, task: dataTask)
+            completionHandler(.cancel)
+            return
+        }
+        guard response.expectedContentLength <= limit else {
+            fail(AudioInputError(oversizedMessage), task: dataTask)
+            completionHandler(.cancel)
+            return
+        }
+        lock.withLock {
+            httpResponse = http
+            if response.expectedContentLength > 0 {
+                collected.reserveCapacity(Int(response.expectedContentLength))
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded = lock.withLock { () -> Bool in
+            guard rejectedError == nil else { return false }
+            if collected.count + data.count > limit {
+                rejectedError = AudioInputError(oversizedMessage)
+                return true
+            }
+            collected.append(data)
+            return false
+        }
+        if exceeded { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let (cont, result): (CheckedContinuation<(Data, HTTPURLResponse), Error>?, Result<(Data, HTTPURLResponse), Error>) = lock.withLock {
+            let cont = continuation
+            continuation = nil
+            if let rejectedError { return (cont, .failure(rejectedError)) }
+            if let error { return (cont, .failure(error)) }
+            guard let httpResponse else { return (cont, .failure(AudioInputError(invalidResponseMessage))) }
+            return (cont, .success((collected, httpResponse)))
+        }
+        cont?.resume(with: result)
+    }
+
+    private func fail(_ error: Error, task: URLSessionDataTask) {
+        lock.withLock {
+            if rejectedError == nil { rejectedError = error }
+        }
+        task.cancel()
     }
 }
 
@@ -143,25 +223,159 @@ extension URLSession {
                       oversizedMessage: InterfaceText,
                       invalidResponseMessage: InterfaceText,
                       validateStatus: ((HTTPURLResponse) throws -> Void)? = nil) async throws -> (Data, HTTPURLResponse) {
-        let (bytes, response) = try await bytes(for: request, delegate: NoRedirect.shared)
-        defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse else {
-            throw AudioInputError(invalidResponseMessage)
-        }
-        try validateStatus?(http)
-        guard response.expectedContentLength <= limit else {
-            throw AudioInputError(oversizedMessage)
-        }
-        var collected = Data()
-        if response.expectedContentLength > 0 {
-            collected.reserveCapacity(Int(response.expectedContentLength))
-        }
-        for try await byte in bytes {
-            guard collected.count < limit else {
-                throw AudioInputError(oversizedMessage)
+        try Task.checkCancellation()
+        let activeTask = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let delegate = BoundedBytesDelegate(
+                    limit: limit,
+                    oversizedMessage: oversizedMessage,
+                    invalidResponseMessage: invalidResponseMessage,
+                    validateStatus: validateStatus,
+                    continuation: continuation
+                )
+                let task = self.dataTask(with: request)
+                task.delegate = delegate
+                activeTask.withLock { active in
+                    active = task
+                    if Task.isCancelled { task.cancel() }
+                    else { task.resume() }
+                }
             }
-            collected.append(byte)
+        } onCancel: {
+            activeTask.withLock { $0?.cancel() }
         }
-        return (collected, http)
+    }
+
+    static func downloadFile(
+        request: URLRequest,
+        expectedBytes: Int64,
+        configuration: URLSessionConfiguration = .ephemeral,
+        filenamePrefix: String,
+        filenameExtension: String = "",
+        httpErrorMessage: @escaping @Sendable (Int) -> InterfaceText,
+        validateRedirect: (@Sendable (URL) -> InterfaceText?)? = nil,
+        progress: @escaping @Sendable (Double, Int64) -> Void
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let activeTask = OSAllocatedUnfairLock<URLSessionDownloadTask?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { completion in
+                let delegate = ThrottledDownloadDelegate(
+                    expectedBytes: expectedBytes,
+                    filenamePrefix: filenamePrefix,
+                    filenameExtension: filenameExtension,
+                    httpErrorMessage: httpErrorMessage,
+                    validateRedirect: validateRedirect,
+                    progress: progress,
+                    completion: completion
+                )
+                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                let task = session.downloadTask(with: request)
+                activeTask.withLock { active in
+                    active = task
+                    if Task.isCancelled { task.cancel() }
+                    else { task.resume() }
+                }
+            }
+        } onCancel: {
+            activeTask.withLock { $0?.cancel() }
+        }
+    }
+}
+
+private final class ThrottledDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let expectedBytes: Int64
+    private let filenamePrefix: String
+    private let filenameExtension: String
+    private let httpErrorMessage: @Sendable (Int) -> InterfaceText
+    private let validateRedirect: (@Sendable (URL) -> InterfaceText?)?
+    private let progress: @Sendable (Double, Int64) -> Void
+    private let completion: CheckedContinuation<URL, Error>
+    private let minProgressInterval: Duration = .milliseconds(50)
+    // URLSession delivers delegate callbacks on its serial delegate queue.
+    private var lastProgressTime: ContinuousClock.Instant?
+    private var result: Result<URL, Error>?
+
+    init(expectedBytes: Int64,
+         filenamePrefix: String,
+         filenameExtension: String,
+         httpErrorMessage: @escaping @Sendable (Int) -> InterfaceText,
+         validateRedirect: (@Sendable (URL) -> InterfaceText?)?,
+         progress: @escaping @Sendable (Double, Int64) -> Void,
+         completion: CheckedContinuation<URL, Error>) {
+        self.expectedBytes = expectedBytes
+        self.filenamePrefix = filenamePrefix
+        self.filenameExtension = filenameExtension
+        self.httpErrorMessage = httpErrorMessage
+        self.validateRedirect = validateRedirect
+        self.progress = progress
+        self.completion = completion
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if let validateRedirect {
+            guard let url = request.url else {
+                result = .failure(AudioInputError("下载跳转地址无效，已中止。"))
+                task.cancel()
+                completionHandler(nil)
+                return
+            }
+            if let errorMessage = validateRedirect(url) {
+                result = .failure(AudioInputError(errorMessage))
+                task.cancel()
+                completionHandler(nil)
+                return
+            }
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
+        let now = ContinuousClock.now
+        let isFirst = lastProgressTime == nil
+        let isComplete = expected > 0 && totalBytesWritten >= expected
+        if !isFirst, !isComplete, let last = lastProgressTime, now - last < minProgressInterval {
+            return
+        }
+        lastProgressTime = now
+        let fraction = expected > 0 ? min(1, Double(totalBytesWritten) / Double(expected)) : 0
+        progress(fraction, totalBytesWritten)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            result = .failure(AudioInputError(httpErrorMessage(status)))
+            return
+        }
+        let manager = FileManager.default
+        let suffix = filenameExtension.isEmpty ? "" : ".\(filenameExtension)"
+        let destination = manager.temporaryDirectory.appendingPathComponent("\(filenamePrefix)\(UUID().uuidString)\(suffix)")
+        result = Result {
+            try manager.moveItem(at: location, to: destination)
+            return destination
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        if let error {
+            if case .success(let file) = result { try? FileManager.default.removeItem(at: file) }
+            if case .failure(let existing) = result {
+                completion.resume(throwing: existing)
+            } else {
+                completion.resume(throwing: error)
+            }
+        } else {
+            completion.resume(with: result ?? .failure(URLError(.cannotCreateFile)))
+        }
     }
 }

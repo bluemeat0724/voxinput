@@ -55,7 +55,7 @@ actor SenseVoiceCoreML {
         return parts.joined()
     }
 
-    private static func segmentEnd(_ samples: [Float], from start: Int) -> Int {
+    static func segmentEnd(_ samples: [Float], from start: Int) -> Int {
         let limit = min(start + maxSamples, samples.count)
         guard limit < samples.count else { return limit }
         // ponytail: use the quietest 20 ms near the cut. Add VAD boundaries if splits cut speech regularly.

@@ -85,7 +85,7 @@ enum RewriteSelfCheck {
         guard defaults.resolvedProvider(in: [providerA, providerB], fallbackID: providerA.id)?.id == providerA.id else {
             throw AudioInputError("Rewrite provider should fall back to the correction provider when unset.")
         }
-        var customSettings = RewriteSettings(
+        let customSettings = RewriteSettings(
             enabled: false,
             shortcut: CommandGesture.Side.right.rawValue,
             selectedTemplateID: UUID(), // Non-existent template should fall back to first
@@ -98,8 +98,7 @@ enum RewriteSelfCheck {
               reloaded.resolvedProvider(in: [providerA, providerB], fallbackID: providerA.id)?.id == providerB.id else {
             throw AudioInputError("Rewrite settings persistence or fallback resolution failed.")
         }
-        customSettings.providerID = UUID()
-        guard customSettings.resolvedProvider(in: [providerA], fallbackID: providerA.id) == nil else {
+        guard reloaded.resolvedProvider(in: [providerA], fallbackID: providerA.id) == nil else {
             throw AudioInputError("A removed explicit rewrite provider must not silently substitute another provider.")
         }
     }
@@ -225,6 +224,12 @@ enum RewriteSelfCheck {
 
         // Full field extraction when selection is collapsed.
         let fullText = "你好🎉世界"
+        guard case .failure(.unreadableInput) = resolve(value: fullText),
+              case .failure(.unreadableInput) = resolve(value: fullText, selection: NSRange(location: 7, length: 0)),
+              case .failure(.unreadableInput) = resolve(value: fullText, selection: NSRange(location: 2, length: 8)),
+              case .failure(.unreadableInput) = resolve(value: fullText, selection: NSRange(location: 2, length: 1)) else {
+            throw AudioInputError("An unreadable or invalid selection must never expand to the whole field.")
+        }
         guard case .success(let whole) = resolve(value: fullText, selection: NSRange(location: 2, length: 0)),
               whole.text == fullText,
               whole.range == NSRange(location: 0, length: 6),
@@ -247,7 +252,7 @@ enum RewriteSelfCheck {
         }
 
         // Size limit check.
-        guard case .failure(.textTooLong) = resolve(value: "abcdefghij", maxBytes: 5) else {
+        guard case .failure(.textTooLong) = resolve(value: "abcdefghij", selection: NSRange(location: 0, length: 0), maxBytes: 5) else {
             throw AudioInputError("Oversized input must be rejected before calling the rewrite model.")
         }
     }

@@ -147,14 +147,15 @@ final class HotKey {
     }
 
     func setShortcut(_ shortcut: String, requestPermission: Bool = false) throws {
-        if let side = CommandGesture.Side(rawValue: shortcut) {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let side = CommandGesture.Side(rawValue: trimmed) {
             guard side.rawValue != rewriteName else {
                 throw AudioInputError("该快捷键已被「双击改写」占用。请换一组快捷键。")
             }
             try setCommandShortcut(side, requestPermission: requestPermission)
             return
         }
-        let (codeValue, modifiers, normalized) = try Self.parseCombination(shortcut)
+        let (codeValue, modifiers, normalized) = try Self.parseCombination(trimmed)
         guard normalized != rewriteName else {
             throw AudioInputError("该快捷键已被「双击改写」占用。请换一组快捷键。")
         }
@@ -183,11 +184,12 @@ final class HotKey {
     }
 
     func setRewriteShortcut(_ shortcut: String?, requestPermission: Bool = false) throws {
-        guard let shortcut, !shortcut.isEmpty else {
+        guard let shortcut, !shortcut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             clearRewriteShortcut()
             return
         }
-        if let side = CommandGesture.Side(rawValue: shortcut) {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let side = CommandGesture.Side(rawValue: trimmed) {
             guard side.rawValue != name else {
                 throw AudioInputError("该快捷键已被听写占用。请换一组快捷键。")
             }
@@ -201,7 +203,7 @@ final class HotKey {
             rewriteName = side.rawValue
             return
         }
-        let (codeValue, modifiers, normalized) = try Self.parseCombination(shortcut)
+        let (codeValue, modifiers, normalized) = try Self.parseCombination(trimmed)
         guard normalized != name else {
             throw AudioInputError("该快捷键已被听写占用。请换一组快捷键。")
         }
@@ -275,20 +277,30 @@ final class HotKey {
                 resetCommandGesture()
                 cancel()
             }
-        } else if id.id == keyID, pressed != isDown {
+        } else if id.id == keyID, combination != nil, pressed != isDown {
             isDown = pressed
             rewriteDoubleTap.reset()
+            rewriteTapPressedAt = nil
             changed(pressed)
-        } else if id.id == rewriteKeyID, pressed {
-            if rewriteAllowed() {
-                if rewriteDoubleTap.registerTap(at: now()) {
-                    rewriteTriggered()
-                }
-            } else {
-                rewriteDoubleTap.reset()
-            }
+        } else if id.id == rewriteKeyID, rewriteCombination != nil {
+            handleRewriteKey(pressed: pressed)
         }
         return noErr
+    }
+
+    private func handleRewriteKey(pressed: Bool) {
+        guard rewriteAllowed() else {
+            rewriteTapPressedAt = nil
+            rewriteDoubleTap.reset()
+            return
+        }
+        if pressed {
+            if rewriteTapPressedAt == nil { rewriteTapPressedAt = now() }
+        } else if let start = rewriteTapPressedAt {
+            rewriteTapPressedAt = nil
+            let end = now()
+            if rewriteDoubleTap.registerTap(at: end, holdDuration: end - start) { rewriteTriggered() }
+        }
     }
 
     private func ensureCommandTap(requestPermission: Bool) throws {
@@ -337,17 +349,18 @@ final class HotKey {
             if let commandTap { CGEvent.tapEnable(tap: commandTap, enable: true) }
             return
         }
-        guard type == .flagsChanged else {
-            rewriteDoubleTap.reset()
-            rewriteTapPressedAt = nil
-            if commandGesture.pending != nil || holdDelay != nil || commandRecording {
-                interruptCommandGesture()
-            }
-            return
-        }
         let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
-        handleCommandFlagsChanged(keyCode: keyCode, flags: flags)
+        if type == .flagsChanged {
+            handleCommandFlagsChanged(keyCode: keyCode, flags: flags)
+        } else if type == .keyDown, rewriteCombination?.code == UInt32(keyCode),
+                  Self.capturedName(keyCode: keyCode, flags: flags) == rewriteName {
+            // Carbon delivers this same key separately. Only interrupt the standalone Command gesture.
+            commandGesture.reset()
+            interruptDictationCommandGesture()
+        } else {
+            interruptCommandGesture()
+        }
     }
 
     func handleCommandFlagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
@@ -393,17 +406,12 @@ final class HotKey {
                 rewriteDoubleTap.reset()
                 rewriteTapPressedAt = nil
             } else if released == rewriteSide {
-                let timestamp = now()
-                let holdDuration = rewriteTapPressedAt.map { timestamp - $0 }
-                rewriteTapPressedAt = nil
-                if rewriteDoubleTap.registerTap(at: timestamp, holdDuration: holdDuration) {
-                    rewriteTriggered()
-                }
+                handleRewriteKey(pressed: false)
             } else if previous == rewriteSide && commandGesture.pending != rewriteSide {
                 rewriteTapPressedAt = nil
                 rewriteDoubleTap.reset()
             } else if previous != rewriteSide && commandGesture.pending == rewriteSide {
-                rewriteTapPressedAt = now()
+                handleRewriteKey(pressed: true)
             } else if released != nil && released != rewriteSide {
                 rewriteTapPressedAt = nil
                 rewriteDoubleTap.reset()
@@ -459,6 +467,35 @@ final class HotKey {
     static func selfCheck() async throws {
         let leftDown = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.command.rawValue | 0x08)
         let leftKey = CommandGesture.Side.left.keyCode
+
+        // A Command event tap must let Carbon count complete combination presses exactly once.
+        do {
+            var time = 0.0
+            var rewrites = 0
+            var dictation: [Bool] = []
+            let hotKey = HotKey(testingSide: .left, holdCommand: false, changed: { dictation.append($0) },
+                                rewriteTriggered: { rewrites += 1 }, now: { time })
+            hotKey.rewriteName = "cmd+r"
+            hotKey.rewriteCombination = (UInt32(kVK_ANSI_R), UInt32(cmdKey))
+            guard let key = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_R), keyDown: true) else {
+                throw AudioInputError("Cannot create the local shortcut fixture.")
+            }
+            key.flags = .maskCommand
+            for duration in [0.6, 0.05, 0.05] {
+                hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: leftDown)
+                hotKey.handleCommandEvent(.keyDown, event: key)
+                hotKey.handleRewriteKey(pressed: true)
+                time += duration
+                hotKey.handleRewriteKey(pressed: true)
+                guard rewrites == 0 else { throw AudioInputError("Auto-repeat triggered a rewrite.") }
+                hotKey.handleRewriteKey(pressed: false)
+                hotKey.handleCommandFlagsChanged(keyCode: leftKey, flags: [])
+                time += 0.1
+            }
+            guard rewrites == 1, dictation.isEmpty else {
+                throw AudioInputError("Two combination taps must trigger only rewrite.")
+            }
+        }
 
         // 1. Threshold release race: sleep returns normally right as the key is released.
         do {

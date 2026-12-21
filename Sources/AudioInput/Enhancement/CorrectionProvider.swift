@@ -130,7 +130,7 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
         guard !provider.name.isEmpty, provider.name.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw AudioInputError("请输入服务商名称。")
         }
-        guard !provider.key.isEmpty, provider.key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+        guard Configuration.isValidAPIKey(provider.key) else {
             throw AudioInputError("请输入有效的 API Key。")
         }
         let preset = try provider.preset
@@ -192,21 +192,14 @@ struct CorrectionProvider: Codable, Equatable, Identifiable {
     static let fileLimit = 128 * 1024
 
     private static func read(from file: URL) throws -> [Self] {
-        do {
-            let reader = try FileHandle(forReadingFrom: file)
-            defer { try? reader.close() }
-            let data = try reader.read(upToCount: fileLimit + 1) ?? Data()
-            guard data.count <= fileLimit else {
-                throw AudioInputError("纠错服务商配置超过大小上限。请备份或清理 \(file.lastPathComponent) 后重新打开设置。")
-            }
-            return try JSONDecoder().decode([Self].self, from: data)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return []
-        } catch let error as AudioInputError {
-            throw error
-        } catch {
-            throw AudioInputError("无法读取纠错服务商配置。请检查文件后重新打开设置。")
-        }
+        guard let data = try Configuration.readBoundedData(
+            at: file,
+            limit: fileLimit,
+            oversizedMessage: "纠错服务商配置超过大小上限。请备份或清理 \(file.lastPathComponent) 后重新打开设置。",
+            readErrorMessage: "无法读取纠错服务商配置。请检查文件后重新打开设置。"
+        ) else { return [] }
+        do { return try JSONDecoder().decode([Self].self, from: data) }
+        catch { throw AudioInputError("无法读取纠错服务商配置。请检查文件后重新打开设置。") }
     }
 
     static func save(_ providers: [Self], to file: URL = Self.file) throws -> [Self] {

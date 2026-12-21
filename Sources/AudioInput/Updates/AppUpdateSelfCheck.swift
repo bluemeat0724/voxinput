@@ -652,6 +652,23 @@ extension AppInstaller {
             throw AudioInputError("Swap helper script failed to replace bundle cleanly: \(swapErr)")
         }
 
+        // Simulate a failed open without launching anything on the desktop.
+        let failedOpen = swapHelperScript.replacingOccurrences(of: #"/usr/bin/open "$target""#, with: "false")
+        guard failedOpen != swapHelperScript else { throw AudioInputError("Missing relaunch command in swap fixture.") }
+        for restore in [true, false] {
+            try manager.createDirectory(at: staged, withIntermediateDirectories: true)
+            let script = restore ? failedOpen : failedOpen.replacingOccurrences(of: #"/bin/mv "$backup" "$target""#, with: "false")
+            let (status, _, _) = try runProcess(
+                executable: "/bin/sh",
+                arguments: ["-c", script, "voxinput-updater", "0", target.path, staged.path, stagingDir.path, backup.path, "1"]
+            )
+            let previous = restore ? target : backup
+            guard status != 0, try Data(contentsOf: previous.appendingPathComponent("marker.txt")) == Data("new".utf8) else {
+                throw AudioInputError("Relaunch or rollback failure lost the previous bundle.")
+            }
+            if !restore { try manager.moveItem(at: backup, to: target) }
+        }
+
         // Missing staged directory must fail without deleting target.
         let failedStaging = tempRoot.appendingPathComponent(".staging-missing", isDirectory: true)
         try manager.createDirectory(at: failedStaging, withIntermediateDirectories: true)

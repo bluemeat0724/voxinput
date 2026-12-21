@@ -9,7 +9,7 @@ struct DeepSeekRecognizer {
     private let session: URLSession
 
     init(key: String, session: URLSession? = nil) throws {
-        guard !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+        guard Configuration.isValidAPIKey(key) else {
             throw AudioInputError("请输入有效的 DeepSeek API Key。")
         }
         self.key = key

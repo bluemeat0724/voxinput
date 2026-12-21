@@ -15,7 +15,7 @@ enum FeedbackWriting: Equatable {
 enum FeedbackKind: Equatable {
     case hidden
     case recording
-    case preparingModel(modelTitle: String)
+    case preparingModel(modelTitle: String, slow: Bool = false)
     case recognizing(sourceTitle: InterfaceText, uploading: Bool)
     case refining(serviceTitle: InterfaceText)
     case correcting(modelTitle: String)
@@ -137,6 +137,8 @@ enum FeedbackState {
 
     static func detail(for kind: FeedbackKind) -> String? {
         switch kind {
+        case .preparingModel(_, true):
+            localized("首次编译本地模型，请稍候")
         case .recognizing(_, true), .refining:
             localized("正在上传")
         case .supplementSkipped(let reason), .rewriteSkipped(let reason):
@@ -182,8 +184,16 @@ enum FeedbackState {
     }
 
     static func formatElapsed(_ seconds: TimeInterval, limit: Int = AudioRecorder.maxSeconds) -> String {
-        let total = min(max(0, Int(seconds.rounded(.towardZero))), limit)
-        return String(format: "%d:%02d", total / 60, total % 60)
+        let cap = max(0, limit)
+        let clamped: Int
+        if !seconds.isFinite || seconds <= 0 {
+            clamped = 0
+        } else if seconds >= Double(cap) {
+            clamped = cap
+        } else {
+            clamped = Int(seconds.rounded(.towardZero))
+        }
+        return String(format: "%d:%02d", clamped / 60, clamped % 60)
     }
 
     static func symbolName(for kind: FeedbackKind) -> String {
@@ -221,6 +231,9 @@ enum FeedbackState {
                    "Model preparation should be a dedicated status, not a fake percentage.")
         try expect(detail(for: .preparingModel(modelTitle: "SenseVoice Small · Core ML INT8")), nil,
                    "Preparation should stay a short status without extra explanation.")
+        try expect(detail(for: .preparingModel(modelTitle: "SenseVoice Small · Core ML INT8", slow: true)),
+                   "首次编译本地模型，请稍候",
+                   "Slow Core ML compilation should explain the delay to the user.")
         try expect(symbolName(for: .preparingModel(modelTitle: "SenseVoice Small · Core ML INT8")), "hourglass",
                    "Model preparation should use a distinct symbol.")
         try expect(title(for: .recognizing(sourceTitle: "SenseVoice Small · Core ML INT8", uploading: false)), "正在识别",

@@ -40,7 +40,7 @@ final class App: NSObject, NSApplicationDelegate {
     private var dictionaryError: InterfaceText?
     private var correctionMemory = ""
     private var memoryError: InterfaceText?
-    private var recordingForRefine: (source: Source, retainsAudio: Bool)?
+    private var recording: (source: Source, retainsAudio: Bool, target: InsertionTarget?)?
     private var cloudReady = false
     private var quitAfterWriting = false
     private let inserter = TextInserter()
@@ -48,8 +48,10 @@ final class App: NSObject, NSApplicationDelegate {
     private lazy var feedback = FeedbackPresenter(preferences: preferences)
     private var feedbackSession: UInt64 = 0
     private var announceCancel = true
+    private var silentCancelSession: UInt64?
     private var activeRefine: RefineTakeStore.Lease?
     private var secondPress: Task<Void, Never>?
+    private var secondPressGeneration: UInt64 = 0
     private var awaitingSecondPress = false
 
     static func main() {
@@ -73,7 +75,7 @@ final class App: NSObject, NSApplicationDelegate {
         if arguments.count > 1 {
             Task {
                 do {
-                    let isSelfCheck = ["--self-check", "--dictionary-ui-check"].contains(arguments[1])
+                    let isSelfCheck = ["--self-check", "--dictionary-ui-check", "--property-check", "--benchmark"].contains(arguments[1])
                     try await InterfaceLanguage.$override.withValue(isSelfCheck ? .simplifiedChinese : nil) {
                         try await runCommand(arguments)
                     }
@@ -138,7 +140,13 @@ final class App: NSObject, NSApplicationDelegate {
             reloadDictionary()
             reloadMemory()
             reloadRewriteTemplates()
-            let controller = DictationController(recognize: localRecognition, insert: inserter.insert)
+            let controller = DictationController(recognize: localRecognition) { [weak self] text in
+                guard let self, let recording = self.recording else { throw CancellationError() }
+                return try await self.inserter.insert(text, into: recording.target)
+            }
+            controller.formatTranscript = { [preferences] in
+                TrailingPeriod.load(from: preferences).apply(to: $0)
+            }
             recordingMode = mode
             let shortcut = try HotKey(changed: { [weak self, weak controller] pressed in
                 guard let self, let controller else { return }
@@ -197,7 +205,12 @@ final class App: NSObject, NSApplicationDelegate {
                 self.rewrite.selectedTemplateID = id
                 self.rewrite.save(in: self.preferences)
                 self.refreshMenu()
-            }, startRefine: { [weak self] in self?.requestRefine() })
+            }, startRefine: { [weak self] in self?.requestRefine() },
+               clearTranscript: { [weak self] in
+                self?.cancelSecondPress()
+                self?.refineStore.clear()
+                self?.feedback.hide()
+            })
             self.statusMenu = statusMenu
             feedback.onChange = { [weak self] _ in self?.refreshMenu() }
             feedback.onElapsedTick = { [weak self] snapshot in self?.statusMenu?.updateElapsed(feedback: snapshot) }
@@ -211,8 +224,8 @@ final class App: NSObject, NSApplicationDelegate {
                 self.feedback.present(.cancelled, generation: self.feedbackSession)
             }
             controller.completed = { [weak self] samples, text, outcome in
-                guard let self, let recording = self.recordingForRefine else { return }
-                self.recordingForRefine = nil
+                guard let self, let recording = self.recording else { return }
+                self.recording = nil
                 switch outcome {
                 case .confirmed:
                     self.feedback.present(.pasted, generation: self.feedbackSession, glow: .completed)
@@ -241,7 +254,7 @@ final class App: NSObject, NSApplicationDelegate {
             refreshMenu()
             controller.stateChanged = { [weak self, weak shortcut] state in
                 if state == .idle, let self {
-                    self.recordingForRefine = nil
+                    self.recording = nil
                     if let lease = self.activeRefine {
                         self.refineStore.release(lease)
                         self.activeRefine = nil
@@ -259,7 +272,10 @@ final class App: NSObject, NSApplicationDelegate {
                     NSApp.terminate(nil)
                 }
             }
-            controller.reportError = { [weak self] message in self?.reportError(message) }
+            controller.reportError = { [weak self] message in
+                guard let self, self.silentCancelSession != self.feedbackSession else { return }
+                self.reportError(message)
+            }
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             if !AXIsProcessTrustedWithOptions(options) {
                 log.error("Grant VoxInput Accessibility access to paste into other apps.")
@@ -309,19 +325,31 @@ final class App: NSObject, NSApplicationDelegate {
 
     private var localRecognition: ([Float]) async throws -> String {
         { [weak self, localModel, preferences] samples in
-            if let self, await localModel.needsPreparation() {
-                let session = self.feedbackSession
-                let modelTitle = self.localKind.title
-                self.feedback.present(.preparingModel(modelTitle: modelTitle), generation: session)
-                await localModel.prepare()?.value
-                if self.feedbackSession == session, self.controller?.state == .recognizing {
-                    self.feedback.present(
-                        FeedbackState.recognizingKind(source: .local, localModelTitle: self.localKind.title),
-                        generation: session
-                    )
+            guard let self else { throw CancellationError() }
+            let session = self.feedbackSession
+            if await localModel.needsPreparation() {
+                if await localModel.hasONNXFallback {
+                    _ = await localModel.prepare()
+                } else {
+                    try Task.checkCancellation()
+                    let modelTitle = self.localKind.title
+                    self.feedback.present(.preparingModel(modelTitle: modelTitle), generation: session)
+                    let slowHint = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        guard let self, !Task.isCancelled,
+                              self.feedbackSession == session, self.controller?.state == .recognizing else { return }
+                        self.feedback.present(.preparingModel(modelTitle: modelTitle, slow: true), generation: session)
+                    }
+                    defer { slowHint.cancel() }
+                    try await localModel.waitForPreparation()
+                    slowHint.cancel()
+                    if self.feedbackSession == session, self.controller?.state == .recognizing {
+                        self.feedback.present(
+                            FeedbackState.recognizingKind(source: .local, localModelTitle: self.localKind.title),
+                            generation: session
+                        )
+                    }
                 }
-            } else {
-                await localModel.prepare()?.value
             }
             return try await localModel.recognize(samples, useITN: preferences.bool(forKey: Self.senseVoiceITNKey))
         }
@@ -330,7 +358,7 @@ final class App: NSObject, NSApplicationDelegate {
     private func applySource(_ source: Source, cloud: (([Float]) async throws -> String)? = nil) {
         if source != self.source {
             cancelSecondPress()
-            recordingForRefine = nil
+            recording = nil
             refineStore.clear()
         }
         controller?.recognize = cloud ?? localRecognition
@@ -422,8 +450,10 @@ final class App: NSObject, NSApplicationDelegate {
             settings = RecognitionSettings(model: localKind, preferences: preferences, mode: mode,
                                            useITN: preferences.bool(forKey: Self.senseVoiceITNKey),
                                            recognizeLocal: { [weak self] samples in
-                guard let self else { throw CancellationError() }
-                return try await self.localRecognition(samples)
+                guard let self, self.controller?.state == .idle else { throw CancellationError() }
+                let model = self.localModel
+                try await model.waitForPreparation()
+                return try await model.recognize(samples, useITN: self.preferences.bool(forKey: Self.senseVoiceITNKey))
             }, onSelectSource: { [weak self] source in
                 try self?.selectSource(source)
             }, onSave: {
@@ -512,11 +542,7 @@ final class App: NSObject, NSApplicationDelegate {
                     self.enhancement.correctionProviderID = nil
                     self.enhancement.save(in: self.preferences)
                 }
-                if let selectedRewrite = self.rewrite.providerID,
-                   !self.correctionProviders.contains(where: { $0.id == selectedRewrite }) {
-                    self.rewrite.providerID = nil
-                    self.rewrite.save(in: self.preferences)
-                }
+                // Keep a removed rewrite ID. Only an explicit nil opts into the correction provider.
                 self.cancelSecondPress()
                 self.refreshMenu()
             }, onSaveDictionary: { [weak self] entries in
@@ -567,7 +593,9 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func presentControllerState(_ state: DictationController.State) {
         switch state {
-        case .idle, .recording, .refining, .rewriting:
+        case .idle:
+            if feedback.current.kind.isInProgress { feedback.hide() }
+        case .recording, .refining, .rewriting:
             break
         case .recognizing:
             feedback.present(FeedbackState.recognizingKind(source: source, localModelTitle: localKind.title),
@@ -650,10 +678,14 @@ final class App: NSObject, NSApplicationDelegate {
             cancelSecondPress()
             controller.stop()
         case .waitForSecondPress:
+            secondPressGeneration &+= 1
+            let generation = secondPressGeneration
             awaitingSecondPress = true
             secondPress = Task { [weak self, weak controller] in
                 do { try await Task.sleep(for: RefineGesture.window) } catch { return }
-                guard let self, let controller, self.awaitingSecondPress, controller.state == .idle else { return }
+                guard let self, let controller, !Task.isCancelled,
+                      self.secondPressGeneration == generation,
+                      self.awaitingSecondPress, controller.state == .idle else { return }
                 self.cancelSecondPress()
                 self.startRecording(controller: controller)
             }
@@ -692,8 +724,7 @@ final class App: NSObject, NSApplicationDelegate {
         controller.start()
         if controller.state == .recording {
             refineStore.clear()
-            recordingForRefine = (source, source == .local && enhancement.cloudASREnabled)
-            inserter.prepareFocusedApplication()
+            recording = (source, source == .local && enhancement.cloudASREnabled, try? inserter.prepareFocusedApplication())
             feedback.present(.recording, generation: feedbackSession, glow: .recordingStarted)
         }
     }
@@ -777,7 +808,7 @@ final class App: NSObject, NSApplicationDelegate {
                 issues.append(reason.messageText)
                 write = write ?? "degraded reason=\(reason.logCode)"
             case .discarded:
-                if Task.isCancelled, self.announceCancel {
+                if Task.isCancelled, self.announceCancel, self.silentCancelSession != session {
                     self.feedback.present(.cancelled, generation: session)
                 }
                 return
@@ -849,7 +880,7 @@ final class App: NSObject, NSApplicationDelegate {
         }) { [weak self] result in
             guard let self else { return }
             guard !Task.isCancelled else {
-                if self.announceCancel {
+                if self.announceCancel, self.silentCancelSession != session {
                     self.feedback.present(.cancelled, generation: session)
                 }
                 return
@@ -881,6 +912,7 @@ final class App: NSObject, NSApplicationDelegate {
                     self.refineStore.clear()
                 }
             )
+            guard self.silentCancelSession != session else { return }
             let kind: FeedbackKind
             var issue: InterfaceText?
             switch replacement.outcome {
@@ -890,7 +922,7 @@ final class App: NSObject, NSApplicationDelegate {
                 kind = .supplementSubmitted
             case .failed(let reason):
                 if Task.isCancelled {
-                    if self.announceCancel {
+                    if self.announceCancel, self.silentCancelSession != session {
                         self.feedback.present(.cancelled, generation: session)
                     }
                     return
@@ -907,6 +939,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     private func cancelSecondPress() {
+        secondPressGeneration &+= 1
         awaitingSecondPress = false
         secondPress?.cancel()
         secondPress = nil
@@ -914,9 +947,10 @@ final class App: NSObject, NSApplicationDelegate {
 
     @objc private func cancelSession() {
         announceCancel = false
+        silentCancelSession = feedbackSession
         cancelSecondPress()
         shortcut?.resetCommandGesture()
-        recordingForRefine = nil
+        recording = nil
         refineStore.clear()
         controller?.cancel()
         feedback.hide()
